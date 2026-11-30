@@ -90,6 +90,35 @@ function mercatorY(latitude) {
   return Math.asinh(Math.tan(limited * Math.PI / 180)) / (2 * Math.PI)
 }
 
+// Size and spacing in map pixels. A label can always be revealed by tapping its land.
+const LABEL_CLEARANCE = 14
+const LABEL_WIDTH = 84
+const LABEL_HEIGHT = 32
+
+function visibleLabelLands(territories, scale, relief, viewport) {
+  const selected = relief?.land
+  const candidates = []
+  for (const land of territories) {
+    if (viewport && !inBounds(viewport, land.label_point)) continue
+    const { longitude, latitude } = land.label_point
+    // One degree spans at least this many screen pixels in both axes.
+    const clearance = labelClearance(land.geometry.coordinates, [longitude, latitude]) * scale / 360
+    candidates.push({ land, priority: land === selected ? 2 : Number(clearance >= LABEL_CLEARANCE),
+      x: longitude * scale / 360, y: mercatorY(latitude) * scale + (land === selected ? relief.height : 0) })
+  }
+  candidates.sort((a, b) => b.priority - a.priority || b.land.area_m2 - a.land.area_m2 || a.land.id - b.land.id)
+  const labels = [], owners = new Set()
+  for (const candidate of candidates) {
+    const { land, priority, x, y } = candidate
+    // When zoomed out, retain one representative parcel per owner where labels fit.
+    if (priority === 0 && owners.has(land.owner)) continue
+    if (labels.some(p => Math.abs(x - p.x) < LABEL_WIDTH && Math.abs(y - p.y) < LABEL_HEIGHT)) continue
+    labels.push(candidate)
+    owners.add(land.owner)
+  }
+  return labels.map(p => p.land)
+}
+
 function makeRelief(land, scale) {
   const origin = land.label_point
   const north = mercatorY(origin.latitude)
@@ -233,4 +262,4 @@ function runnerLabel(number) {
   return '跑者 #' + number
 }
 
-module.exports = { inBounds, territoryAt, territoryLayers, pickTerritorySurface, outcomeLayers, frame, areaText, trackLines, recordedTrackMap, createTrackPlayback, playbackFrame, durationText, ownerText, runnerLabel, mercatorY }
+module.exports = { inBounds, territoryAt, territoryLayers, visibleLabelLands, pickTerritorySurface, outcomeLayers, frame, areaText, trackLines, recordedTrackMap, createTrackPlayback, playbackFrame, durationText, ownerText, runnerLabel, mercatorY }

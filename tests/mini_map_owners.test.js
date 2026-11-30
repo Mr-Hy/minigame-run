@@ -56,6 +56,47 @@ test('本人标记常显简称，点地块或昵称均可查看全名', async t 
   assert.match(page.data.selection.detail, /6′00″\/公里/)
 })
 
+test('同屏25片仅在主要地块中心标注，碎片可点选且缩放后重新避让', async t => {
+  const page = mapPage(t)
+  const degree = 360 / page._viewScale
+  function rectangle(id, x, y, width, height) {
+    const ring = [[x,y], [x+width,y], [x+width,y+height], [x,y+height], [x,y]]
+    return { ...territory, id, area_m2: width * height,
+      label_point: { longitude: (x + width / 2) * degree, latitude: (y + height / 2) * degree },
+      geometry: { coordinates: [ring.map(([lon, lat]) => [lon * degree, lat * degree])] } }
+  }
+  const main = rectangle(30, 40, 50, 120, 100)
+  const adjacent = rectangle(2, 160, 82, 36, 36)
+  const separate = rectangle(4, 250, 50, 100, 100)
+  const slivers = Array.from({ length: 22 }, (_, i) => rectangle(i + 40, 100, 200 + i * 36, 8, 25))
+  const territories = [adjacent, ...slivers, separate, main]
+  t.mock.method(api, 'map', async () => ({ bounds, territories }))
+  await page.refreshMap()
+  assert.equal(page.data.mapCount, 25)
+  assert.equal(page.data.polygons.length, 25)
+  assert.deepEqual(page.data.markers.map(m => [m.id, m.longitude, m.latitude]),
+    [main, separate].map(land => [land.id, land.label_point.longitude, land.label_point.latitude]))
+
+  page.selectTerritory({ detail: adjacent.label_point })
+  assert.equal(page._selectedLand.id, adjacent.id)
+  assert.equal(page.data.selection.label, '我 · 跑者_00007')
+  assert.deepEqual(page.data.markers.map(m => m.id), [adjacent.id, separate.id])
+  page.selectTerritory({ detail: slivers[0].label_point })
+  assert.equal(page.data.markers[0].id, slivers[0].id)
+
+  page.selectTerritory({ detail: { longitude: degree, latitude: degree } })
+  page.updateMapScale(null, 19)
+  assert.equal(page.data.markers.length, 25)
+  page.updateMapScale(null, 17)
+  assert.deepEqual(page.data.markers.map(m => m.id), [main.id, separate.id])
+
+  const nearbyOwner = { ...separate, owner: 'runner-b' }
+  const distantOwner = { ...rectangle(100, 12000, 60, 100, 100), owner: 'runner-c' }
+  territories.splice(territories.indexOf(separate), 1, nearbyOwner, distantOwner)
+  page.updateMapScale(null, 11)
+  assert.deepEqual(page.data.markers.map(m => m.id), [main.id, distantOwner.id])
+})
+
 test('实地地图选中、缩放、切换和取消时，头像昵称与顶面同步，轨迹仍在实际位置', async t => {
   const page = mapPage(t)
   const first = { ...territory, id: 1, owner: 'runner-b', owner_display_name: '跑者乙',
@@ -399,6 +440,7 @@ test('头像按地块绑定，头像加载失败后同一领主的多个标记�
   own.geometry = square(7, 10)
   own.label_point = { latitude: 8, longitude: 8 }
   other.geometry = square(4, 7)
+  other.label_point = { latitude: 5.5, longitude: 5.5 }
   second.geometry = square(0, 3)
   const territories = [own, other, second]
   t.mock.method(api, 'map', async () => ({ bounds, territories }))

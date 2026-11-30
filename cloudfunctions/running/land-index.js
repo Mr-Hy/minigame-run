@@ -4,6 +4,7 @@ const { createHash } = require('node:crypto')
 const { bounds } = require('./geometry')
 
 const FANOUT = 16
+const READ_BATCH = 100
 const IO_BATCH = 8
 const LAND_PREFIX = 't'
 const NODE_PREFIX = 'i'
@@ -187,7 +188,7 @@ async function updateLandIndex(repo, root, removedLands, addedLands, pack, loade
   async function loadBranches(refs) {
     const keys = refs.map(ref => ref.key).filter(key => key && !loadedBranches.has(key))
     if (!keys.length) return
-    const docs = await repo.getMapNodes(keys)
+    const docs = await repo.getDocuments(keys)
     for (const key of keys) {
       const children = docs.get(key)?.children
       if (!children?.length) throw storageError()
@@ -283,9 +284,9 @@ async function queryLandIndex(repo, root, boxes, unpack, onSkipped, loadedBranch
   let level = root && matches(root) ? [root] : []
   while (level.length) {
     const next = []
-    for (let i = 0; i < level.length; i += FANOUT) {
-      const keys = level.slice(i, i + FANOUT).map(ref => ref.key)
-      const nodes = await repo.getMapNodes(keys)
+    for (let i = 0; i < level.length; i += READ_BATCH) {
+      const keys = level.slice(i, i + READ_BATCH).map(ref => ref.key)
+      const nodes = await repo.getDocuments(keys)
       if (nodes.size !== keys.length) {
         throw storageError()
       }

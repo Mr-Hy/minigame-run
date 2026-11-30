@@ -1,6 +1,7 @@
 'use strict'
 
-const { enclosedRegions } = require('./enclosed-regions')
+const { enclosedRegions, confirmedRegions } = require('./enclosed-regions')
+const { trackChecksum } = require('./track-checksum')
 const EPSILON_M = 1e-6
 
 function crossingTime(previous, next, distance) {
@@ -87,16 +88,18 @@ function analyzeRunTrack(grid, start, end, points) {
   const fixes = grid.validFixes(start, end, points)
   const { polygon, ...analysis } = grid.analyzeFixes(start, end, fixes)
   const route = fixes.map(p => grid.toXY(p.latitude, p.longitude))
-  let regions = polygon ? [polygon] : []
-  if (!polygon && !analysis.reasons.includes('distance_too_short')) {
+  let regions = []
+  if (!analysis.reasons.includes('distance_too_short')) {
+    analysis.track_checksum = trackChecksum(fixes)
     // Preserve the usual closing segment only when the finish is near the start.
     // Longer open tracks may still contain one or more completed loops.
-    const boundary = analysis.reasons.includes('finish_too_far') ? route : [...route, route[0]]
-    regions = enclosedRegions(boundary)
+    const closed = !analysis.reasons.includes('finish_too_far')
+    const candidates = polygon ? [polygon] : enclosedRegions(closed ? [...route, route[0]] : route)
+    regions = confirmedRegions(grid, candidates, route, fixes, closed)
     analysis.area_m2 = regions.reduce((sum, region) => sum + grid.measureArea(region), 0)
     analysis.valid_loop = regions.length > 0
-    analysis.reasons = regions.length ? [] : ['no_enclosed_area']
-    analysis.reason_messages = regions.length ? [] : ['轨迹没有围出面积']
+    analysis.reasons = regions.length ? [] : [candidates.length ? 'uncertain_boundary' : 'no_enclosed_area']
+    analysis.reason_messages = regions.length ? [] : [candidates.length ? '围出的区域太窄，定位精度不足以确认边界' : '轨迹没有围出面积']
   }
   const path = analysis.distance_m < 1000 - EPSILON_M ? [] : timedPath(grid, fixes, route)
   return { analysis: { ...analysis, ...kilometerSplits(path, analysis.distance_m, start, end) },

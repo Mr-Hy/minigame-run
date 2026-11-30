@@ -37,6 +37,20 @@ function viewport(left, bottom, right, top) {
   return { west: sw.longitude, south: sw.latitude, east: ne.longitude, north: ne.latitude }
 }
 
+test('混合精度按完整边界确认，保留精确重走的小圈并排除浮点交点处的漂移窄条', () => {
+  function finish(route) {
+    const points = route.map(([x, y, accuracy], i) => ({ ...grid.toGeo(x, y), timestamp: 100 + i * 10, accuracy }))
+    return analyzeRunTrack(grid, 100, points.at(-1).timestamp, points).analysis
+  }
+  // A low-accuracy approach traced the bottom edge before all three sides were measured accurately.
+  const repeated = finish([[320, 0, 3], [0, 0, 0.1], [4, 0, 0.1], [0, 4, 0.1], [0, 0, 0.1]])
+  approx(repeated.area_m2, 8)
+  // The clipped part of the first leg ends at a non-representable intersection coordinate.
+  const narrow = finish([[0, 0, 3], [300, 37, 0.1], [90, 10, 0.1], [60, 9, 0.1]])
+  assert.equal(narrow.area_m2, 0)
+  assert.deepEqual(narrow.reasons, ['uncertain_boundary'])
+})
+
 test('整圈均速超过十八公里每小时才标记配速异常，边界两侧均可正常圈地', () => {
   function finish(width) {
     const ring = [[0, 0], [width, 0], [width, 75], [0, 75], [0, 0]]

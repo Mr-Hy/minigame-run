@@ -4,11 +4,11 @@ const results = require('../../lib/results')
 const { callWx, issues, deviceLocationIssue, getMapPosition } = require('../../lib/location')
 const { shortNickname } = require('../../lib/nickname')
 const { pace } = require('../../lib/run-format')
-const { territoryAt, pickTerritorySurface, inBounds, areaText, territoryLayers, trackLines, durationText } = require('../../lib/map')
+const { territoryAt, pickTerritorySurface, inBounds, areaText, territoryLayers, visibleLabelLands, trackLines, durationText } = require('../../lib/map')
 const { ownTerritory } = require('../../lib/territory-theme')
 
 const labels = {
-  idle: '准备出发', locating: '正在获取起点', running: '跑步中', finishing: '正在结算', pending: '等待重新结算'
+  idle: '准备出发', locating: '正在获取起点', running: '跑步中', finishing: '已停表', pending: '等待重新结算'
 }
 
 function regionBounds(region) {
@@ -104,7 +104,9 @@ Page({
     this.setData({ signedIn: true, hasResult: !!results.get(), actionError: '' })
     this.drawTerritories()
     this._unsubscribe = tracker.subscribe(state => this.showTrack(state || tracker.snapshot()))
-    tracker.restore().catch(error => {
+    tracker.restore().then(() => {
+      if (view === this._view && this.canUseRun() && this.data.phase === 'pending') return this.settle()
+    }).catch(error => {
       if (view === this._view) this.setData({ actionError: error.message })
     })
     this._clock = setInterval(() => {
@@ -153,7 +155,10 @@ Page({
     if (Number.isFinite(zoom)) this._zoom = zoom
     if (!Number.isFinite(width) || Math.abs(width / this._viewScale - 1) < 0.001) return
     this._viewScale = width
-    if (this._selectedLand && this._visible) this.drawTerritories()
+    if (this._visible && this._mapData) {
+      if (this._selectedLand) this.drawTerritories()
+      else this.setData(this.mapOwnerMarkers())
+    }
   },
 
   clearPlayerView() {
@@ -303,7 +308,12 @@ Page({
       strokeWidth: 2, color: ownSelection ? ownTerritory.dark : '#8E421D',
       fillColor: ownSelection ? ownTerritory.rim : '#FEF5DD' }] : []
     this.setData({ selection, polygons: layer.polygons, circles, polylines: layer.lines.concat(this._routeLines),
-      ...ownerMarkers(this._mapData.territories, player, this._failedAvatars, layer.relief) })
+      ...this.mapOwnerMarkers() })
+  },
+
+  mapOwnerMarkers() {
+    const lands = visibleLabelLands(this._mapData.territories, this._viewScale, this._relief, this._viewport || this._mapData.bounds)
+    return ownerMarkers(lands, this.canUseRun() ? this._player : '', this._failedAvatars, this._relief)
   },
 
   markerAvatarError(event) {
@@ -405,8 +415,8 @@ Page({
     this.showMetrics(s, s.elapsed)
     const points = s.points || []
     const tail = points[points.length - 1]
-    const changed = !last || s.phase !== last.phase || !last.points || last.points.length !== points.length ||
-      (tail && tail !== last.points[last.points.length - 1])
+    const changed = !last || !last.points || last.points.length !== points.length ||
+      points.some((point, i) => point !== last.points[i])
     if (changed) {
       this._routeLines = trackLines(points)
       this.setData({ polylines: this._outlines.concat(this._routeLines) })
@@ -471,6 +481,7 @@ Page({
   async settle() {
     if (!this.canUseRun()) return this.openLogin()
     if (this._action) return
+    const player = this._player
     this._action = true
     this.setData({ actionError: '' })
     try {
@@ -486,10 +497,9 @@ Page({
         return
       }
       this.setData({ hasResult: true })
-      this.refreshMap()
       this.openResult()
     } catch (err) {
-      this.setData({ actionError: err.message || '结算未完成，请重试' })
+      if (this.canUseRun() && this._player === player) this.setData({ actionError: err.message || '结算未完成，请重试' })
     } finally { this._action = false }
   },
 

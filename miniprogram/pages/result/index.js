@@ -184,6 +184,11 @@ Page({
   async readRoute(id, player, view) {
     this.setData({ routeLoading: true, routeError: '' })
     try {
+      const local = !this._runId && results.getTrack(this.result)
+      if (local) {
+        await this.showTrack(local, this.result.started_at, this.result.ended_at, view)
+        return
+      }
       let run
       try {
         run = await api.getRun(id, player, true)

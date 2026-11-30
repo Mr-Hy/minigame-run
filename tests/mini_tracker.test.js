@@ -203,7 +203,7 @@ test('断网跨多批缓存、重启恢复与结算响应丢失均保留整圈�
   await tick()
   phone.emit(5)
   await begun
-  for (let i = 1; i <= 300; i++) {
+  for (let i = 1; i < 1000; i++) {
     clock++
     phone.emit(5, 121.47 + i / 1e5)
   }
@@ -212,7 +212,7 @@ test('断网跨多批缓存、重启恢复与结算响应丢失均保留整圈�
   tracker = load(api)
   await Promise.all([tracker.restore(), tracker.restore()])
   assert.equal(phone.handlers.size, 1)
-  assert.equal(tracker.snapshot().points.length, 301)
+  assert.equal(tracker.snapshot().points.length, 1000)
   clock += 95
   phone.emit(5)
   const end = clock
@@ -226,9 +226,93 @@ test('断网跨多批缓存、重启恢复与结算响应丢失均保留整圈�
   assert.equal(tracker.snapshot().elapsed, end - origin)
   online = true
   await assert.rejects(tracker.finish(), /响应丢失/)
-  assert.deepEqual(await tracker.finish(), { end, count: 302 })
-  assert.ok(sizes.length >= 3 && sizes.every(n => n <= 128))
-  assert.equal(saved.get(end).timestamp - saved.get(origin + 300).timestamp, 95)
+  assert.deepEqual(await tracker.finish(), { end, count: 1001 })
+  assert.deepEqual(sizes, [1000])
+  assert.equal(saved.get(end).timestamp - saved.get(origin + 999).timestamp, 95)
   assert.equal(ids.size, 1)
+  assert.equal(disk.size, 0)
+})
+
+test('确认完赛时先停表并保存结束时间，登录超时或重启也不会继续计时和采点', async t => {
+  let clock = origin
+  t.mock.method(Date, 'now', () => clock * 1000)
+  const disk = new Map()
+  const phone = device(disk)
+  let login = async () => ({ player_id: 'wx-first' })
+  const service = { login: () => login(), start: async () => ({}), finish: async (id, end) => ({ end }) }
+  let tracker = load(service)
+  const start = tracker.start()
+  await tick()
+  phone.emit(5)
+  await start
+  await tick()
+  let failLogin
+  login = () => new Promise((_, reject) => { failLogin = reject })
+  clock += 42
+  const finish = tracker.finish()
+  assert.equal(tracker.snapshot().phase, 'finishing')
+  assert.equal(phone.handlers.size, 0)
+  assert.equal(disk.get('running-territory.active.wx-first').endedAt, origin + 42)
+  clock += 60
+  phone.emit(5, 121.48)
+  assert.equal(tracker.snapshot().points.length, 1)
+  assert.equal(tracker.snapshot().elapsed, 42)
+  failLogin(new Error('网络超时'))
+  await assert.rejects(finish, /待提交.*网络超时/)
+  assert.equal(tracker.snapshot().phase, 'pending')
+
+  login = async () => ({ player_id: 'wx-first' })
+  tracker = load(service)
+  await tracker.restore()
+  assert.equal(tracker.snapshot().phase, 'pending')
+  assert.deepEqual(await tracker.finish(), { end: origin + 42 })
+})
+
+test('大轨迹等在途补传结束后分包，结算重试只发未确认的尾段', async t => {
+  const size = 30000
+  let clock = origin + size
+  t.mock.method(Date, 'now', () => clock * 1000)
+  const header = 'running-territory.active.wx-first'
+  const draft = { playerId: 'wx-first', id: 'long-run', sent: 1, startedAt: origin, endedAt: null }
+  const disk = new Map([[header, draft]])
+  const points = Array.from({ length: size }, (_, i) => ({
+    latitude: 31.23, longitude: 121.47 + i / 1e8, accuracy: 5, timestamp: origin + i
+  }))
+  for (let i = 0; i < size; i += 128) disk.set(header + '.long-run.' + i / 128, points.slice(i, i + 128))
+  assert.ok(Buffer.byteLength(JSON.stringify(points)) > 2 * 1024 * 1024)
+  device(disk)
+  let release, shouldFail = true
+  const calls = []
+  const service = {
+    async append(id, batch) {
+      calls.push({ action: 'append', batch })
+      if (calls.length === 1) await new Promise(resolve => { release = resolve })
+    },
+    async finish(id, end, batch) {
+      calls.push({ action: 'finish', batch, end })
+      if (shouldFail) throw new Error('响应丢失')
+      return { end }
+    }
+  }
+  let tracker = load(service)
+  await tracker.restore()
+  assert.equal(calls.length, 1)
+  const finishing = tracker.finish()
+  await tick()
+  release()
+  await assert.rejects(finishing, /响应丢失/)
+  assert.ok(calls.length >= 2)
+  assert.equal(calls.at(-1).action, 'finish')
+  assert.ok(calls.at(-1).batch.length > 0)
+  assert.deepEqual(calls.flatMap(call => call.batch), points.slice(1))
+  for (const { batch } of calls) assert.ok(Buffer.byteLength(JSON.stringify(batch)) <= 2 * 1024 * 1024)
+  const firstFinish = calls.at(-1)
+  calls.length = 0
+  clock += 60
+  shouldFail = false
+  tracker = load(service)
+  await tracker.restore()
+  assert.deepEqual(await tracker.finish(), { end: origin + size })
+  assert.deepEqual(calls, [firstFinish])
   assert.equal(disk.size, 0)
 })

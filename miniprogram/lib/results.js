@@ -1,6 +1,22 @@
 const api = require('./api')
+const { trackChecksum } = require('./generated/track-checksum')
 let latest = null
 let pendingCelebration = null
+const finishedTracks = new WeakMap()
+
+function rememberTrack(result, draft, path) {
+  if (!result.track_checksum || result.player_id !== draft.playerId || result.run_id !== draft.id ||
+      result.started_at !== draft.startedAt || result.ended_at !== draft.endedAt) return
+  // The live path is already sorted and deduplicated; late device timestamps can exceed the finish time.
+  const points = path.filter(point => point.timestamp <= result.ended_at)
+  if (points.length === result.valid_point_count && trackChecksum(points) === result.track_checksum) {
+    finishedTracks.set(result, points)
+  }
+}
+
+function getTrack(result) {
+  return result && result.player_id === api.playerId() ? finishedTracks.get(result) : undefined
+}
 
 function path(player) {
   return wx.env.USER_DATA_PATH + '/last-territory-run-' + player + '.json'
@@ -41,4 +57,4 @@ function takeCelebration(result) {
   return true
 }
 
-module.exports = { get, save, takeCelebration }
+module.exports = { get, save, takeCelebration, rememberTrack, getTrack }

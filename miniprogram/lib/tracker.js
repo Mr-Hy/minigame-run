@@ -1,7 +1,11 @@
 const api = require('./api')
+const results = require('./results')
 
 const HEADER = 'running-territory.active'
-const BATCH = 128
+const STORAGE_CHUNK = 128
+// Four numeric fields serialize to fewer than 160 ASCII bytes per fix, including separators.
+// Even the longest numeric representations fit the server's 2 MiB points limit.
+const MAX_UPLOAD_POINTS = 12000
 const listeners = new Set()
 const now = () => Date.now() / 1000
 const headerKey = player => HEADER + '.' + player
@@ -116,8 +120,8 @@ function addToPath(point) {
 
 function saveSample(point) {
   samples.push(point)
-  const index = Math.floor((samples.length - 1) / BATCH)
-  wx.setStorageSync(chunkKey(run, index), samples.slice(index * BATCH))
+  const index = Math.floor((samples.length - 1) / STORAGE_CHUNK)
+  wx.setStorageSync(chunkKey(run, index), samples.slice(index * STORAGE_CHUNK))
 }
 
 function onPoint(raw) {
@@ -207,8 +211,9 @@ async function upload(final) {
     wx.setStorageSync(headerKey(run.playerId), run)
   }
   const end = samples.length
-  while (end - run.sent > (final ? BATCH : 0)) {
-    const stop = Math.min(run.sent + BATCH, end)
+  while (run.sent < end && (final || !finishTask)) {
+    const stop = Math.min(run.sent + MAX_UPLOAD_POINTS, end)
+    if (final && stop === end) break
     await api.append(run.id, samples.slice(run.sent, stop), run.playerId)
     run.sent = stop
     wx.setStorageSync(headerKey(run.playerId), run)
@@ -217,7 +222,7 @@ async function upload(final) {
 }
 
 function backgroundUpload(force = false) {
-  if (phase !== 'running' || uploadTask || (!force && now() - lastUpload < 15)) return
+  if (phase !== 'running' || uploadTask || finishTask || (!force && now() - lastUpload < 15)) return
   lastUpload = now()
   uploadTask = upload(false).then(() => {
     if (message.startsWith('轨迹已缓存在本机')) {
@@ -265,7 +270,7 @@ async function loadDraft(player) {
     const chunk = wx.getStorageSync(chunkKey(run, i))
     if (!Array.isArray(chunk) || !chunk.length) break
     chunk.forEach(point => { samples.push(point); addToPath(point) })
-    if (chunk.length < BATCH) break
+    if (chunk.length < STORAGE_CHUNK) break
   }
   phase = run.endedAt === null ? 'running' : 'pending'
   message = phase === 'pending' ? '跑步已结束，点击重试提交。' : ''
@@ -351,31 +356,37 @@ function finish() {
   if (finishTask) return finishTask
   if (phase !== 'running' && phase !== 'pending') return Promise.reject(new Error('当前没有可结束的跑步。'))
   const finishing = run
-  const endedAt = Math.max(run.startedAt, now())
   finishTask = (async () => {
-    if (restoreTask) await restoreTask.catch(() => {})
-    const session = await api.login()
     checkPlayer(finishing.playerId)
-    if (session.player_id !== finishing.playerId || run !== finishing) throw new Error('请使用本次跑步的微信账号登录。')
     phase = 'finishing'
-    if (run.endedAt === null) run.endedAt = endedAt
-    message = '正在提交本圈轨迹。'
+    if (finishing.endedAt === null) finishing.endedAt = Math.max(finishing.startedAt, now())
     stopLocation()
-    publish()
+    let saved = false
     try {
-      wx.setStorageSync(headerKey(run.playerId), run)
+      wx.setStorageSync(headerKey(finishing.playerId), finishing)
+      saved = true
+      message = '跑步已结束，正在结算。你可以先离开，稍后回到这里查看。'
+      publish()
+      if (restoreTask) await restoreTask.catch(() => {})
+      const session = await api.login()
+      checkPlayer(finishing.playerId)
+      if (session.player_id !== finishing.playerId || run !== finishing) throw new Error('请使用本次跑步的微信账号登录。')
       if (uploadTask) await uploadTask
       const result = await upload(true)
+      results.rememberTrack(result, finishing, path)
       wx.removeStorageSync(headerKey(run.playerId))
-      for (let i = 0; i * BATCH < samples.length; i++) wx.removeStorageSync(chunkKey(run, i))
+      for (let i = 0; i * STORAGE_CHUNK < samples.length; i++) wx.removeStorageSync(chunkKey(run, i))
       resetRun()
       publish()
       return result
     } catch (error) {
-      phase = 'pending'
-      message = '本圈待提交。' + (error.message || '请检查网络后重试。')
-      publish()
-      throw new Error(message)
+      if (run === finishing) {
+        phase = 'pending'
+        message = saved ? '本圈待提交。' + (error.message || '请检查网络后重试。') : '结束时间未能保存到本机，请在本页重试。'
+        publish()
+        throw new Error(message)
+      }
+      throw error
     }
   })().finally(() => { finishTask = null })
   return finishTask

@@ -8,7 +8,7 @@ const METRICS = {
   distance: { property: 'distance_units', reachedAt: 'distance_reached_at', scale: DISTANCE_UNITS }
 }
 
-function documents(database) {
+function documents(database, command) {
   const collection = database.collection(COLLECTION)
   return {
     async get(key) {
@@ -24,12 +24,30 @@ function documents(database) {
     },
     async setScore(key, row) {
       await database.collection(SCORES).doc(key).set({ data: row })
+    },
+    async incrementScore(key, delta, runId, reachedAt) {
+      const doc = database.collection(SCORES).doc(key)
+      const data = { last_run_id: runId }
+      if (delta.area_units) {
+        data.area_units = command.inc(delta.area_units)
+        data.area_reached_at = reachedAt
+      }
+      if (delta.distance_units) {
+        data.distance_units = command.inc(delta.distance_units)
+        data.distance_reached_at = reachedAt
+      }
+      const { stats } = await doc.update({ data })
+      if (stats.updated === 0) {
+        await doc.set({ data: { ...delta, last_run_id: runId,
+          area_reached_at: delta.area_units ? reachedAt : null,
+          distance_reached_at: delta.distance_units ? reachedAt : null } })
+      }
     }
   }
 }
 
 function createRepository(db) {
-  const records = documents(db)
+  const records = documents(db, db.command)
   const scores = db.collection(SCORES)
 
   return {
@@ -41,7 +59,7 @@ function createRepository(db) {
       }).get()
       return data ? data.value : null
     },
-    async getMapNodes(keys) {
+    async getDocuments(keys) {
       const { data } = await db.collection(COLLECTION).where({ _id: db.command.in(keys) })
         .limit(keys.length).get()
       return new Map(data.map(row => [row._id, row.value]))
@@ -178,7 +196,7 @@ function createRepository(db) {
       }
     },
     transaction(work) {
-      return db.runTransaction(tx => work(documents(tx)))
+      return db.runTransaction(tx => work(documents(tx, db.command)))
     }
   }
 }

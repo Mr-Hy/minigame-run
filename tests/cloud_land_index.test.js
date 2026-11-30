@@ -14,7 +14,7 @@ function repository() {
       docs.set(key, structuredClone(value))
       writes.push(key)
     },
-    async getMapNodes(keys) {
+    async getDocuments(keys) {
       reads.push(...keys)
       return new Map(keys.filter(key => docs.has(key)).map(key => [key, structuredClone(docs.get(key))]))
     }

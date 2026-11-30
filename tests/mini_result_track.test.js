@@ -87,6 +87,30 @@ function completeRun(result) {
   return { ...result, status: 'finished', result, points: fixes }
 }
 
+test('当场轨迹与服务端按内容匹配才免读，缺点或同点数改坐标时从云端回放', async t => {
+  signIn(t)
+  const { Grid } = require('../cloudfunctions/running/geometry')
+  const { analyzeRunTrack } = require('../cloudfunctions/running/track')
+  const { analysis } = analyzeRunTrack(new Grid(), 100, 245, points)
+  let latest
+  t.mock.method(results, 'get', () => latest)
+  const read = t.mock.method(api, 'getRun', async () => completeRun(latest))
+  for (const [suffix, path, expectedReads] of [
+    ['complete', [...points, { ...points[3], timestamp: 246 }], 0],
+    ['missing', points.slice(1), 1],
+    ['changed', points.map((p, i) => i === 1 ? { ...p, latitude: p.latitude + 0.00001 } : p), 1]
+  ]) {
+    latest = { ...record(suffix), ...analysis }
+    results.rememberTrack(latest, { playerId: player, id: suffix, startedAt: 100, endedAt: 245 }, path)
+    const before = read.mock.callCount()
+    const page = mount({})
+    await page.onShow()
+    assert.equal(read.mock.callCount() - before, expectedReads)
+    assert.equal(page.data.meters, Math.round(latest.distance_m))
+    assert.deepEqual(page.data.routeMap.lines.map(line => line.points), [coordinates.slice(0, 2), coordinates.slice(2)])
+  }
+})
+
 function replayClock(t) {
   t.mock.timers.enable({ apis: ['Date', 'setTimeout', 'setInterval'], now: 10000 })
   return ms => {

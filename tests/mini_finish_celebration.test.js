@@ -154,3 +154,29 @@ test('里程不足时回到待跑状态，提示未记录，并保留上次有�
   assert.deepEqual(routes, ['/pages/result/index'])
   assert.deepEqual(notices, ['不足 300 米，本次未记录'])
 })
+
+test('等待结算期间可离开页面，网络失败后返回会自动重试同一次跑步', async t => {
+  const { run, routes, session } = await runner(t, 'returning-runner')
+  session.updates = { records: [], milestones: [] }
+  const attempts = []
+  let rejectFinish
+  const finish = api.finish
+  t.mock.method(api, 'finish', (...args) => {
+    attempts.push(args)
+    return attempts.length === 1 ? new Promise((_, reject) => { rejectFinish = reject }) : finish(...args)
+  })
+  await run.startRun()
+  const submitting = run.settle()
+  assert.equal(run.data.phase, 'finishing')
+  assert.equal(run.data.phaseLabel, '已停表')
+  await new Promise(resolve => setImmediate(resolve))
+  run.onHide()
+  rejectFinish(new Error('连接中断'))
+  await submitting
+  assert.deepEqual(routes, [])
+  await run.onShow()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(attempts.length, 2)
+  assert.deepEqual(attempts[1], attempts[0])
+  assert.deepEqual(routes, ['/pages/result/index'])
+})

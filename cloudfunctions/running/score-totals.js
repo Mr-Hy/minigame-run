@@ -122,21 +122,12 @@ async function publishScores(tx, changes, runId, endedAt) {
       rows.push([scoreKey(board, delta.subject), { ...delta, board }])
     }
   }
-  // Read before writing, in the same order across concurrent settlements.
+  // Acquire score documents in the same order across concurrent settlements.
   rows.sort(([a], [b]) => a.localeCompare(b))
   const reachedAt = Date.now()
-  const updates = []
   for (const [id, delta] of rows) {
-    const old = await tx.getScore(id)
-    updates.push([id, {
-      ...delta, last_run_id: runId,
-      area_units: (old?.area_units || 0) + delta.area_units,
-      distance_units: (old?.distance_units || 0) + delta.distance_units,
-      area_reached_at: delta.area_units ? reachedAt : old?.area_reached_at ?? null,
-      distance_reached_at: delta.distance_units ? reachedAt : old?.distance_reached_at ?? null
-    }])
+    await tx.incrementScore(id, delta, runId, reachedAt)
   }
-  for (const [id, row] of updates) await tx.setScore(id, row)
 }
 
 module.exports = {

@@ -42,6 +42,12 @@ function area(shape) {
   return shape.reduce((sum, ring, i) => sum + (i === 0 ? 1 : -1) * ringArea(ring), 0)
 }
 
+// Each clipping result already consists of disjoint, normalized polygons.
+function mergeClipResults(groups) {
+  if (groups.length < 2) return groups[0] || []
+  return clip.union(groups.flat())
+}
+
 function bounds(shape) {
   let left = Infinity, bottom = Infinity, right = -Infinity, top = -Infinity
   for (const [x, y] of shape[0]) {
@@ -278,7 +284,7 @@ class Grid {
       const key = JSON.stringify([outcome, previousOwner, oldPace, owner, score])
       if (!events.has(key)) events.set(key, { info: {outcome, previous_owner: previousOwner,
         previous_pace_s_per_km: oldPace, owner, pace_s_per_km: score}, parts: [] })
-      for (const part of parts) events.get(key).parts.push(part)
+      events.get(key).parts.push(parts)
     }
     const addLand = (owner, score, shape, source) => {
       const land = { owner, pace_s_per_km: score, shape, area_m2: this.measureArea(shape) }
@@ -300,7 +306,7 @@ class Grid {
           wins ? player : owner, Math.min(score, pace), overlap)
         if (wins) {
           for (const part of clip.difference(shape, loop)) addLand(owner, score, part, land)
-          for (const part of overlap) acquisitions.push(part)
+          acquisitions.push(overlap)
           continue
         }
       }
@@ -310,9 +316,9 @@ class Grid {
     const empty = clip.difference(loop, ...occupied)
     if (empty.length) {
       record('claimed', null, null, player, pace, empty)
-      for (const part of empty) acquisitions.push(part)
+      acquisitions.push(empty)
     }
-    let acquired = acquisitions.length ? clip.union(acquisitions) : []
+    let acquired = mergeClipResults(acquisitions)
     for (const land of sameScore) {
       if (acquired.length) {
         const merged = clip.union(acquired, land.shape)
@@ -328,7 +334,7 @@ class Grid {
     for (const part of acquired) addLand(player, pace, part)
     const outcomes = []
     for (const { info, parts } of events.values()) {
-      for (const shape of clip.union(parts)) {
+      for (const shape of mergeClipResults(parts)) {
         outcomes.push({ ...info, ...this.describe(shape) })
       }
     }

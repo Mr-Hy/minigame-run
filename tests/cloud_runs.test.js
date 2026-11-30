@@ -23,7 +23,7 @@ function repository() {
       const { origin, revision, next_id, viewRoot, viewRevision, settlementRevision } = map
       return structuredClone({ origin, revision, next_id, viewRoot, viewRevision, settlementRevision })
     },
-    async getMapNodes(keys) {
+    async getDocuments(keys) {
       return new Map(keys.filter(key => docs.has(key)).map(key => [key, structuredClone(docs.get(key))]))
     },
     async lossReportRows(player, before, limit) {
@@ -53,8 +53,14 @@ function repository() {
       const run = queue.then(async () => {
         const writes = new Map(), scoreWrites = new Map()
         const result = await fn({
-          getScore: async id => structuredClone(scores.get(id) ?? null),
-          setScore: async (id, data) => { scoreWrites.set(id, structuredClone(data)) },
+          incrementScore: async (id, delta, runId, reachedAt) => {
+            const old = scores.get(id)
+            scoreWrites.set(id, { ...delta, last_run_id: runId,
+              area_units: (old?.area_units || 0) + delta.area_units,
+              distance_units: (old?.distance_units || 0) + delta.distance_units,
+              area_reached_at: delta.area_units ? reachedAt : old?.area_reached_at ?? null,
+              distance_reached_at: delta.distance_units ? reachedAt : old?.distance_reached_at ?? null })
+          },
           get, set: async (id, data) => { writes.set(id, structuredClone(data)) }
         })
         for (const [id, data] of writes) docs.set(id, data)
@@ -83,7 +89,7 @@ test('多层空间索引只读取局部地块，多视窗重叠时不重读，�
   })
   const pack = (_, value) => ({ value }), unpack = (_, ref) => ref.value
   const root = await buildLandIndex(repo, [], lands, pack)
-  const reads = t.mock.method(repo, 'getMapNodes')
+  const reads = t.mock.method(repo, 'getDocuments')
   const boxes = [[995, 1995, 2020, 2020], [1000, 2000, 1010, 2010]]
   const found = await queryLandIndex(repo, root, boxes, unpack)
   const expected = [65, 66]
@@ -124,7 +130,7 @@ test('视野查询在夺地分割后返回相交的各块，附近查询跳过�
 
   const preciseCheck = t.mock.method(model, 'visible')
   const reads = t.mock.method(repo, 'get')
-  const mapReads = t.mock.method(repo, 'getMapNodes')
+  const mapReads = t.mock.method(repo, 'getDocuments')
   const [left] = await viewport(10, 10, 20, 20)
   const [middle] = await viewport(70, 10, 80, 20)
   const [right] = await viewport(145, 10, 155, 20)
@@ -165,7 +171,7 @@ test('局部完赛与全量结算逐场一致，保留远处面积且只读取�
   const currentArea = model.measureArea.bind(model)
   const historicArea = t.mock.method(model, 'measureArea', shape => currentArea(shape) + 14.25)
   const reads = t.mock.method(repo, 'get')
-  const nodeReads = t.mock.method(repo, 'getMapNodes')
+  const nodeReads = t.mock.method(repo, 'getDocuments')
   const players = new Set()
   let lands = [], nextId = 1, peakArea = 0, splitReads = []
   const cases = [
@@ -286,12 +292,15 @@ test('战报分页固定在提交顺序；补传完赛时间和后来产生的�
   await assert.rejects(runs.lossReports('A', '3'), { code: 'invalid_cursor' })
 })
 
-test('competing finishes publish one owner and stable, independently replayable results', async () => {
+test('competing finishes publish one owner and stable, independently replayable results', async t => {
   const repo = repository()
-  const a = createRuns(repo, grid), b = createRuns(repo, grid)
+  const model = new Grid()
+  const analyzed = t.mock.method(model, 'analyzeFixes')
+  const a = createRuns(repo, model), b = createRuns(repo, model)
   await Promise.all([a.start('A', 'A', 1000, loop[0]), b.start('B', 'B', 1000, loop[0])])
   const results = await Promise.all([a.finish('A', 'A', 1120, loop), b.finish('B', 'B', 1120, loop)])
   assert.deepEqual(results.map(r => r.outcomes[0].outcome).sort(), ['claimed', 'failed'])
+  assert.equal(analyzed.mock.callCount(), 2, 'changing the map does not require another GPS analysis')
   const winner = results.find(r => r.outcomes[0].outcome === 'claimed').player_id
   const loser = winner === 'A' ? 'B' : 'A'
   const { territories } = await a.territories(-180, -90, 180, 90)
@@ -304,6 +313,26 @@ test('competing finishes publish one owner and stable, independently replayable 
   assert.deepEqual(await b.finish('A', 'A', 1250, []), results[0])
   assert.deepEqual(await a.get('B', 'B').then(r => r.result), results[1])
   await assert.rejects(a.append('A', 'A', []), { code: 'run_finished' })
+})
+
+test('完赛时并发补点按最新轨迹重算，重复完赛复用首次结果', async t => {
+  const repo = repository(), model = new Grid(), runs = createRuns(repo, model)
+  const analyzed = t.mock.method(model, 'analyzeFixes')
+  await runs.start('A', 'append-during-finish', 1000, loop[0])
+  const extra = fix(1075, 50, 200)
+  const readMap = repo.getMapView.bind(repo)
+  t.mock.method(repo, 'getMapView', async key => {
+    const map = await readMap(key)
+    await runs.append('A', 'append-during-finish', [extra])
+    return map
+  }, { times: 1 })
+  const result = await runs.finish('A', 'append-during-finish', 1120, loop)
+  assert.equal(result.area_m2, 15000)
+  assert.equal(analyzed.mock.callCount(), 2)
+  const saved = await runs.get('A', 'append-during-finish')
+  assert.ok(saved.points.some(point => point.timestamp === extra.timestamp))
+  assert.deepEqual(await runs.finish('A', 'append-during-finish', 1130), result)
+  assert.equal(analyzed.mock.callCount(), 2)
 })
 
 test('run ownership, retries and concurrent overlapping GPS uploads preserve the best sample', async () => {
@@ -445,6 +474,53 @@ test('厘米级尖刺保留实跑里程和主区域，纯往返记录里程但�
   assert.equal(result.valid_loop, false)
   assert.deepEqual(result.outcomes, [])
   assert.equal((await runs.playerSummary('B')).territory_count, 0)
+})
+
+test('道路折返按定位误差识别，两侧仍可分辨时保留完整面积', async t => {
+  for (const width of [2, 8]) await t.test(`道路宽 ${width} 米`, async () => {
+    const runs = createRuns(repository(), grid)
+    // 两条长边各长 200 米，宽 2 米的折返也会围出 400 平方米的斜条。
+    const ox = -0.8 * width, oy = 0.6 * width
+    const route = [[0, 0], [120, 160], [120 + ox, 160 + oy], [ox, oy], [0, 0]]
+    const points = route.map(([x, y], i) => fix(1000 + i * 35, x, y, 12))
+    await runs.start('A', 'road', 1000, points[0])
+    const result = await runs.finish('A', 'road', points.at(-1).timestamp, points.slice(1))
+    const parcels = width === 2 ? [] : [1600]
+    assert.equal(result.valid_loop, parcels.length > 0)
+    assert.ok(Math.abs(result.distance_m - (400 + 2 * width)) < 1e-6)
+    assert.ok(Math.abs(result.area_m2 - (parcels[0] || 0)) < 1e-6)
+    assert.deepEqual((await runs.leaderboard('distance')).entries.map(row => row.value), [400 + 2 * width])
+    const { territories } = await runs.territories(-180, -90, 180, 90)
+    assert.deepEqual(territories.map(land => Math.round(land.area_m2)), parcels)
+  })
+})
+
+test('同趟低精度道路折返与高精度小圈分开判定，保留小圈原始面积', async () => {
+  const runs = createRuns(repository(), grid)
+  const road = [[0, 0], [200, 0], [200, 2], [0, 2], [0, 0]]
+  const garden = [[-60, 0], [-64, 0], [-64, -4], [-60, -4], [-60, 0]]
+  const points = [...road, ...garden].map(([x, y], i) => fix(1000 + i * 20, x, y, i < road.length ? 12 : 0.5))
+  await runs.start('A', 'garden', 1000, points[0])
+  const result = await runs.finish('A', 'garden', points.at(-1).timestamp, points.slice(1))
+  assert.equal(result.distance_m, 480)
+  assert.equal(result.area_m2, 16)
+  assert.deepEqual(result.outcomes.map(row => [row.outcome, row.area_m2]), [['claimed', 16]])
+  assert.deepEqual((await runs.get('A', 'garden')).points, points)
+  const { territories } = await runs.territories(-180, -90, 180, 90)
+  assert.deepEqual(territories.map(land => land.area_m2), [16])
+})
+
+test('有效大圈与已有地块重叠的 1 米窄条仍可按配速夺得', async () => {
+  const runs = createRuns(repository(), grid)
+  await runs.start('A', 'original', 1000, loop[0])
+  await runs.finish('A', 'original', loop.at(-1).timestamp, loop.slice(1))
+  const shifted = square.map(([x, y], i) => fix(2000 + i * 20, x + 99, y + 90))
+  await runs.start('B', 'challenge', 2000, shifted[0])
+  const result = await runs.finish('B', 'challenge', shifted.at(-1).timestamp, shifted.slice(1))
+  assert.deepEqual(result.outcomes.filter(row => row.outcome === 'captured')
+    .map(row => [row.previous_owner, row.area_m2]), [['A', 10]])
+  assert.equal((await runs.playerSummary('A')).area_m2, 9990)
+  assert.equal((await runs.playerSummary('B')).area_m2, 10000)
 })
 
 test('开放路线按所有实际围住的区域结算，进出闭环的路段只计里程', async t => {
@@ -767,11 +843,14 @@ test('失地边界按需复用不可变结果块，保留孔，超出点数或�
   const { boundaries } = await repo.get(report.id)
   assert.ok(Buffer.byteLength(JSON.stringify(boundaries)) < 700)
   assert.equal(boundaries.r0.blocks.length, 2)
-  const get = repo.get
+  const getDocuments = repo.getDocuments
   const reads = []
-  repo.get = async id => { reads.push(id); return get(id) }
+  repo.getDocuments = async ids => {
+    reads.push(ids)
+    return getDocuments([...ids].reverse())
+  }
   assert.deepEqual(await runs.lossReportBoundary('first', report.id, 0), { geometry: withHole })
-  assert.deepEqual(reads.splice(0), boundaries.r0.blocks)
+  assert.deepEqual(reads.splice(0), [boundaries.r0.blocks])
   assert.deepEqual(await runs.lossReportBoundary('first', report.id, 1), { geometry: maxPoints })
   reads.length = 0
   for (const index of [2, 3]) {

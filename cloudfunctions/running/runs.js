@@ -14,6 +14,7 @@ const { settleInBounds } = require('./land-settlement')
 const MAP_KEY = 'park-map'
 const INLINE_BYTES = 32 * 1024
 const BLOCK_BYTES = 96 * 1024
+const BLOCK_BATCH = 6
 const MAX_ATTEMPTS = 8
 
 function keyFor(prefix, value) {
@@ -34,25 +35,36 @@ async function pack(repo, value, previousRef, bytes = Buffer.from(JSON.stringify
 
   const reusable = new Set(previousRef?.blocks)
   const blocks = []
+  let writes = []
   for (let i = 0; i < bytes.length; i += BLOCK_BYTES) {
     const block = bytes.subarray(i, i + BLOCK_BYTES)
     const id = keyFor('b', block)
     blocks.push(id)
     if (!reusable.has(id)) {
-      await repo.set(id, { bytes: block.toString('base64') })
+      writes.push(repo.set(id, { bytes: block.toString('base64') }))
       reusable.add(id)
+      if (writes.length === BLOCK_BATCH) {
+        await Promise.all(writes)
+        writes = []
+      }
     }
   }
+  await Promise.all(writes)
   return { blocks }
 }
 
 async function unpack(repo, ref) {
   if (!ref.blocks) return ref.value
   const chunks = []
-  for (const id of ref.blocks) {
-    const block = await repo.get(id)
-    if (!block) fail(503, 'storage_unavailable', '暂时无法读取完整的跑步数据')
-    chunks.push(Buffer.from(block.bytes, 'base64'))
+  for (let i = 0; i < ref.blocks.length; i += BLOCK_BATCH) {
+    // Six base64 blocks fit in a 1 MiB response. Reassemble in reference order.
+    const keys = ref.blocks.slice(i, i + BLOCK_BATCH)
+    const records = await repo.getDocuments(keys)
+    for (const key of keys) {
+      const block = records.get(key)
+      if (!block) fail(503, 'storage_unavailable', '暂时无法读取完整的跑步数据')
+      chunks.push(Buffer.from(block.bytes, 'base64'))
+    }
   }
   const content = Buffer.concat(chunks)
   const slice = ref.byte_length == null ? content : content.subarray(ref.byte_offset, ref.byte_offset + ref.byte_length)
@@ -88,6 +100,7 @@ function betterFix(a, b) {
 }
 
 function mergePoints(previous, batch) {
+  if (!batch.length) return previous
   const byTime = new Map(previous.map(p => [p.timestamp, p]))
   let changed = false
   for (const point of batch) {
@@ -138,6 +151,7 @@ function createRuns(repo, grid) {
     const key = keyFor('r', runId)
     const finishing = endedAt !== null
     const discardedResult = { recorded: false, run_id: runId, player_id: player }
+    let prepared
     for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
       const run = owned(await repo.get(key), player)
       if (run.discarded_at != null || run.ended_at !== null) {
@@ -148,10 +162,15 @@ function createRuns(repo, grid) {
       if (finishing && endedAt < run.started_at) {
         fail(400, 'invalid_end_time', '结束时间早于开始时间')
       }
-      const previous = await unpack(repo, run.points)
-      const points = mergePoints(previous, batch)
-      if (!finishing && points === previous) return summary(run)
-      const track = finishing ? analyzeRunTrack(grid, run.started_at, endedAt, points) : null
+      // A new map revision changes ownership decisions but not this run's GPS fixes.
+      if (prepared?.revision !== run.revision) {
+        const previous = await unpack(repo, run.points)
+        const points = mergePoints(previous, batch)
+        if (!finishing && points === previous) return summary(run)
+        prepared = { revision: run.revision, points, pointsRef: points === previous ? run.points : null,
+          track: finishing ? analyzeRunTrack(grid, run.started_at, endedAt, points) : null }
+      }
+      const { points, track } = prepared
       if (track?.analysis.reasons.includes('distance_too_short')) {
         // Keep only a retry receipt. Finished-run queries select rows by ended_at.
         const receipt = track.analysis.pace_anomaly ? { ...discardedResult, pace_anomaly: true } : discardedResult
@@ -164,25 +183,22 @@ function createRuns(repo, grid) {
         if (discarded) return receipt
         continue
       }
-      const pointsRef = points === previous ? run.points : await pack(repo, points, run.points)
-      const nextRun = { ...run, revision: run.revision + 1, points: pointsRef, point_count: points.length }
-      let map, nextMap, result, holdings
       const scores = new Map()
+      const [pointsRef, settlement] = await Promise.all([
+        prepared.pointsRef || pack(repo, points, run.points),
+        track?.regions.length ? settleMap(player, track, scores) : null
+      ])
+      prepared.pointsRef = pointsRef
+      const nextRun = { ...run, revision: run.revision + 1, points: pointsRef, point_count: points.length }
+      let result
       let reports = []
 
       if (finishing) {
-        const { analysis, regions } = track
+        const { analysis } = track
         result = { ...analysis, run_id: runId, player_id: player, started_at: run.started_at,
-          ended_at: endedAt, outcomes: [] }
-        if (regions.length) {
-          map = checkMap(await repo.getMapView(MAP_KEY))
-          if (map.revision && map.settlementRevision !== map.revision) fail(503, 'storage_unavailable', '地图结算索引尚未就绪')
-          const settled = await settleInBounds(repo, grid, map, regions, player, analysis.pace_s_per_km, scores, pack, unpack)
-          result.outcomes = settled.outcomes
-          nextMap = settled.nextMap
-          holdings = settled.holdings
-        }
-        nextRun.province_distances = provinceDistances(grid, track.paths)
+          ended_at: endedAt, outcomes: settlement?.outcomes || [] }
+        prepared.provinces ??= provinceDistances(grid, track.paths)
+        nextRun.province_distances = prepared.provinces
         // Keep the province board's net change, including its rounding when parcels split or merge.
         nextRun.province_area_units = {}
         if (result.outcomes.some(row => row.outcome === 'claimed')) {
@@ -207,21 +223,28 @@ function createRuns(repo, grid) {
       // empty, overlapping claims contend on the same map document.
       const published = await repo.transaction(async tx => {
         if ((await tx.get(key)).revision !== run.revision) return false
-        if (map && checkMap(await tx.get(MAP_KEY)).revision !== map.revision) return false
+        if (settlement && checkMap(await tx.get(MAP_KEY)).revision !== settlement.revision) return false
         if (finishing) {
-          const ownedArea = map ? await publishHoldings(tx, player, holdings) : 0
+          const ownedArea = settlement ? await publishHoldings(tx, player, settlement.holdings) : 0
           const performance = runPerformance(result, track, ownedArea)
           nextRun.result.value.achievement_updates = await publishAchievements(tx, result, performance)
           await publishScores(tx, scores, runId, endedAt)
         }
-        if (reports.length) await publishLossReports(tx, reports, nextMap.revision)
+        if (reports.length) await publishLossReports(tx, reports, settlement.nextMap.revision)
         await tx.set(key, nextRun)
-        if (nextMap) await tx.set(MAP_KEY, nextMap)
+        if (settlement?.nextMap) await tx.set(MAP_KEY, settlement.nextMap)
         return true
       })
       if (published) return finishing ? { ...result, achievement_updates: nextRun.result.value.achievement_updates } : summary(nextRun)
     }
     fail(503, 'write_conflict', '多人同时提交，请重试本次请求')
+  }
+
+  async function settleMap(player, track, scores) {
+    const map = checkMap(await repo.getMapView(MAP_KEY))
+    if (map.revision && map.settlementRevision !== map.revision) fail(503, 'storage_unavailable', '地图结算索引尚未就绪')
+    const settled = await settleInBounds(repo, grid, map, track.regions, player, track.analysis.pace_s_per_km, scores, pack, unpack)
+    return { ...settled, revision: map.revision }
   }
 
   async function get(player, runId, includePoints = true) {

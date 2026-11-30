@@ -32,6 +32,7 @@ function database() {
   const reads = []
   const db = {
     command: {
+      inc: amount => value => (value || 0) + amount,
       aggregate: { push: accumulator('$push'), sum: accumulator('$sum'), max: accumulator('$max'), min: accumulator('$min') },
       and: terms => row => terms.every(term => matchesFilter(row, term)),
       or: terms => row => terms.some(term => matchesFilter(row, term)),
@@ -50,6 +51,12 @@ function database() {
       const select = filter => [...documents.values()].filter(row => matchesFilter(row, filter))
       return {
         doc: key => ({
+          update: async ({ data }) => {
+            const doc = documents.get(key)
+            if (!doc) return { stats: { updated: 0 } }
+            for (const [field, value] of Object.entries(data)) doc[field] = typeof value === 'function' ? value(doc[field]) : value
+            return { stats: { updated: 1 } }
+          },
           get: async () => {
             reads.push(name + ':doc')
             return { data: structuredClone(documents.get(key)) ?? null }
@@ -139,6 +146,19 @@ function database() {
   }
   return { repo: createRepository(db), reads }
 }
+
+test('成绩在事务内直接累加，夺地和仅增加里程时分别保留另一项的达成时间', async () => {
+  const { repo, reads } = database()
+  const base = { board: 'national', subject: 'runner' }
+  const add = (area_units, distance_units, run, time) => repo.transaction(tx =>
+    tx.incrementScore('score', { ...base, area_units, distance_units }, run, time))
+  await add(100, 0, 'first', 10)
+  await add(0, 600, 'second', 20)
+  await add(-30, 0, 'third', 30)
+  assert.deepEqual(reads, [])
+  assert.deepEqual(await repo.getScore('score'), { _id: 'score', ...base, last_run_id: 'third',
+    area_units: 70, distance_units: 600, area_reached_at: 30, distance_reached_at: 20 })
+})
 
 test('running routes use the WeChat caller, preserve map ownership and keep tracks private', async () => {
   const { repo } = database()
