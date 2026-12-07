@@ -9,6 +9,7 @@ const runPoster = require('../../lib/run-poster')
 const { callWx } = require('../../lib/location')
 
 const PLAYBACK_DURATION_MS = 3500
+const ROUTE_BATCH_POINTS = 2048
 const SPLITS_PER_PAGE = 10
 
 function splitView(result, page = 0) {
@@ -61,18 +62,6 @@ function detail(region, result) {
 
 function loginError(error) {
   return error.code === 'account_changed' || error.code === 'login_required'
-}
-
-function* routeOverlays(map) {
-  let index = 0
-  for (const line of map.lines) {
-    // Adjacent native polylines share an endpoint and stay inside the same GPS segment.
-    for (let start = 0; start < line.points.length - 1; start += 1024) {
-      const points = line.points.slice(start, start + 1025)
-      yield [`routeMap.lines[${index++}]`, { ...line, points }, points.length]
-    }
-  }
-  for (const [i, circle] of map.circles.entries()) yield [`routeMap.circles[${i}]`, circle, 1]
 }
 
 Page({
@@ -293,19 +282,18 @@ Page({
       this.setData({ routeMap: map })
       return
     }
-    this.setData({ routeMap: { ...map, lines: [], circles: [] } })
-    let batch = {}, count = 0
-    for (const [path, overlay, points] of routeOverlays(map)) {
-      batch[path] = overlay
-      count += points
-      if (count >= 2048) {
-        await new Promise(resolve => this.setData(batch, resolve))
-        if (view !== this._view) return
-        batch = {}
-        count = 0
+    const line = map.lines[0]
+    const points = line.points
+    this.setData({ routeMap: { ...map, lines: [{ ...line, points: points.slice(0, ROUTE_BATCH_POINTS) }] } })
+    for (let start = ROUTE_BATCH_POINTS; start < points.length; start += ROUTE_BATCH_POINTS) {
+      const batch = {}
+      const end = Math.min(start + ROUTE_BATCH_POINTS, points.length)
+      for (let i = start; i < end; i++) {
+        batch[`routeMap.lines[0].points[${i}]`] = points[i]
       }
+      await new Promise(resolve => this.setData(batch, resolve))
+      if (view !== this._view) return
     }
-    if (count) this.setData(batch)
   },
 
   retryRoute() {

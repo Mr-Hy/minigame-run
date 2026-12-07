@@ -46,7 +46,7 @@ function mockCanvas(t) {
   return { page, canvas, text, paths, images, requested }
 }
 
-test('生成海报保留定位断点、长轨迹端点和北京时间的完赛日期', async t => {
+test('生成海报用一条线连接定位空档两侧，保留长轨迹端点和北京时间的完赛日期', async t => {
   const { page, paths, text, images, requested } = mockCanvas(t)
   const previous = config.runPosterCodePath
   t.after(() => { config.runPosterCodePath = previous })
@@ -72,11 +72,15 @@ test('生成海报保留定位断点、长轨迹端点和北京时间的完赛�
   assert.deepEqual(text.slice(statsStart, statsStart + 6), [
     '用时 · 分:秒', '26:38', '平均配速 / 公里', '8′46″', '最快配速 / 公里', '8′06″'
   ])
-  assert.equal(paths.length, 2)
-  assert.ok(paths[0].length < 600)
-  assert.equal(paths[0][0][0], paths[1].at(-1)[0])
-  assert.equal(paths[0].at(-1)[0], paths[1][0][0])
-  assert.ok(paths[1][0][1] < paths[0].at(-1)[1])
+  assert.equal(paths.length, 1)
+  const [route] = paths
+  assert.ok(route.length < 600)
+  const [beforeGap, afterGap, finish] = route.slice(-3)
+  assert.equal(route[0][0], finish[0])
+  assert.equal(route[0][1], beforeGap[1])
+  assert.ok(Math.abs(beforeGap[0] - afterGap[0]) < 1)
+  assert.ok(afterGap[1] < beforeGap[1])
+  assert.equal(afterGap[1], finish[1])
 })
 
 test('配置了可读取的微信小程序码才显示长按识别入口', async t => {

@@ -107,7 +107,7 @@ test('当场轨迹与服务端按内容匹配才免读，缺点或同点数改�
     await page.onShow()
     assert.equal(read.mock.callCount() - before, expectedReads)
     assert.equal(page.data.meters, Math.round(latest.distance_m))
-    assert.deepEqual(page.data.routeMap.lines.map(line => line.points), [coordinates.slice(0, 2), coordinates.slice(2)])
+    assert.deepEqual(page.data.routeMap.lines.map(line => line.points), [coordinates])
   }
 })
 
@@ -154,7 +154,7 @@ test('打开历史记录自动回放，可跳到全程并在不重复读取轨�
   assert.equal(page.data.canvasVisible, true)
   advance(1000)
   assert.equal(page.data.canvasVisible, false)
-  assert.deepEqual(page.data.routeMap.lines.map(line => line.points), [coordinates.slice(0, 2), coordinates.slice(2)])
+  assert.deepEqual(page.data.routeMap.lines.map(line => line.points), [coordinates])
   assert.equal(read.mock.callCount(), 1)
   page.onUnload()
 })
@@ -232,12 +232,12 @@ test('画布不可用时仍能立即看到完整路线', async t => {
   await nextTurn()
   assert.equal(page.data.replaying, false)
   assert.equal(page.data.canvasVisible, false)
-  assert.deepEqual(page.data.routeMap.lines.map(line => line.points), [coordinates.slice(0, 2), coordinates.slice(2)])
+  assert.deepEqual(page.data.routeMap.lines.map(line => line.points), [coordinates])
   page.onUnload()
 })
 
 for (const history of [false, true]) {
-  test(`${history ? '历史明细' : '本次结算'}展示本人未闭环路线，定位空档和首尾均不补线`, async t => {
+  test(`${history ? '历史明细' : '本次结算'}按顺序连接全部有效定位点，开放路线从起点画到终点`, async t => {
     signIn(t)
     const result = record(history ? 'previous-walk' : 'current-walk')
     const cached = t.mock.method(results, 'get', () => history ? null : result)
@@ -248,7 +248,7 @@ for (const history of [false, true]) {
     assert.equal(cached.mock.callCount(), history ? 0 : 1)
     assert.equal(page.data.found, true)
     assert.equal(page.data.valid, false)
-    assert.deepEqual(page.data.routeMap.lines.map(line => line.points), [coordinates.slice(0, 2), coordinates.slice(2)])
+    assert.deepEqual(page.data.routeMap.lines.map(line => line.points), [coordinates])
   })
 }
 
@@ -271,7 +271,7 @@ test('本次轨迹读取失败仍能查看已结算的里程，重试成功后�
   read.mock.mockImplementation(async () => completeRun(result))
   await page.retryRoute()
   assert.equal(page.data.routeError, '')
-  assert.equal(page.data.routeMap.lines.length, 2)
+  assert.deepEqual(page.data.routeMap.lines.map(line => line.points), [coordinates])
 })
 
 test('历史轨迹读不到时仍展示该次跑步摘要', async t => {
@@ -307,12 +307,12 @@ test('离开本次结算页后，迟到的定位点不会重新出现在地图�
   assert.equal(page.data.routeMap, null)
 })
 
-test('超长历史轨迹分批写入地图，保留起终点、每段路线和中途空档', async t => {
+test('超长历史轨迹分批写入地图，长时间失去定位后仍保留每一条连线', async t => {
   signIn(t)
   const gapAt = 20000
   const fixes = Array.from({ length: 22000 }, (_, i) => ({
-    latitude: 31.123456789 + i * 0.00003, longitude: 121.123456789 + i * 0.00001,
-    accuracy: 6, timestamp: 100 + i + (i >= gapAt ? 60 : 0)
+    latitude: 31.123456789 + i * 0.00003 + (i >= gapAt ? 0.009 : 0),
+    longitude: 121.123456789 + i * 0.00001, accuracy: 6, timestamp: 100 + i + (i >= gapAt ? 600 : 0)
   }))
   const result = { ...record('long-walk'), ended_at: fixes.at(-1).timestamp }
   t.mock.method(api, 'getRun', async () => ({ ...result, result, points: fixes }))
@@ -337,10 +337,7 @@ test('超长历史轨迹分批写入地图，保留起终点、每段路线和�
   const positions = fixes.map(({ latitude, longitude }) => ({ latitude, longitude }))
   assert.ok(Buffer.byteLength(JSON.stringify(positions.slice(0, gapAt))) > limit)
   assert.ok(largestUpdate < limit, `最大一次地图更新为 ${largestUpdate} 字节`)
-  const edges = page.data.routeMap.lines.flatMap(({ points }) =>
-    points.slice(1).map((point, i) => [points[i], point]))
-  const expected = positions.flatMap((point, i) => i === 0 || i === gapAt ? [] : [[positions[i - 1], point]])
-  assert.deepEqual(edges, expected)
+  assert.deepEqual(page.data.routeMap.lines.map(line => line.points), [positions])
   const endpoints = page.data.routeMap.circles.map(({ latitude, longitude }) => ({ latitude, longitude }))
   assert.deepEqual(endpoints, [positions[0], positions.at(-1)])
 })

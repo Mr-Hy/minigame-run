@@ -158,12 +158,7 @@ function drawRoute(ctx, map, dimensions, bottom, area) {
     }
     ctx.stroke()
   }
-  // recordedTrackMap appends the start and finish after isolated GPS fixes.
-  const ends = map.circles.length - 2
-  map.circles.forEach((p, i) => {
-    if (i < ends) disc(ctx, xOf(p), yOf(p), 3, ROUTE_COLOR)
-    else drawEndpoint(ctx, xOf(p), yOf(p), i === ends + 1)
-  })
+  map.circles.forEach((p, i) => drawEndpoint(ctx, xOf(p), yOf(p), i === 1))
 }
 
 function drawStats(ctx, result, top, height, code, dark, area) {

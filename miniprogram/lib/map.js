@@ -1,6 +1,6 @@
 const { heightFor, frontEdges, labelClearance, wallPoint } = require('./relief-geometry')
 const { ownTerritory } = require('./territory-theme')
-const { trackSegments, trackEnds, createTrackPlayback, playbackFrame } = require('./track-playback')
+const { trackLine, trackEnds, createTrackPlayback, playbackFrame } = require('./track-playback')
 
 // 微信原生地图使用 GCJ-02 经纬度对象，GeoJSON 使用 [经度, 纬度]。
 function nativePoint(coordinate) {
@@ -220,29 +220,21 @@ function areaText(value) {
 }
 
 function trackLines(points) {
-  return trackSegments(points).filter(segment => segment.points.length > 1)
+  const line = trackLine(points)
+  return line.points.length > 1 ? [line] : []
 }
 
 function recordedTrackMap(points, start, end) {
-  const segments = trackSegments(points, start, end)
-  if (!segments.length) return null
-  const lines = [], circles = []
-  const first = segments[0].points[0]
-  const tail = segments[segments.length - 1].points
-  const last = tail[tail.length - 1]
+  const line = trackLine(points, start, end)
+  const path = line.points
+  if (!path.length) return null
+  const first = path[0], last = path[path.length - 1]
   let west = first.longitude, east = west, south = first.latitude, north = south
-  for (const line of segments) {
-    if (line.points.length > 1) lines.push(line)
-    else if (line.points[0] !== first && line.points[0] !== last) {
-      circles.push({ ...line.points[0], radius: 4, fillColor: line.color, color: '#FFFFFF', strokeWidth: 1 })
-    }
-    for (const p of line.points) {
-      west = Math.min(west, p.longitude); east = Math.max(east, p.longitude)
-      south = Math.min(south, p.latitude); north = Math.max(north, p.latitude)
-    }
+  for (const p of path) {
+    west = Math.min(west, p.longitude); east = Math.max(east, p.longitude)
+    south = Math.min(south, p.latitude); north = Math.max(north, p.latitude)
   }
-  circles.push(...trackEnds(first, last))
-  return { lines, circles, bounds: paddedBounds(west, east, south, north),
+  return { lines: path.length > 1 ? [line] : [], circles: trackEnds(first, last), bounds: paddedBounds(west, east, south, north),
     latitude: (south + north) / 2, longitude: (west + east) / 2 }
 }
 

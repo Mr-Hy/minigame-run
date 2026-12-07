@@ -12,7 +12,7 @@ function canvas() {
   return ctx
 }
 
-test('一帧内绘制完整的分段线和端点，跨日期变更线的视野使用就近经度', () => {
+test('一次画完连续路线和端点，跨日期变更线的回放沿就近经度推进', () => {
   const ctx = canvas()
   const region = { southwest: { longitude: 178, latitude: 55 }, northeast: { longitude: -178, latitude: 61 } }
   const points = [[178.5, 55, 0], [179, 58, 10], [-179.5, 59, 80], [-179, 61, 90]]
@@ -23,16 +23,17 @@ test('一帧内绘制完整的分段线和端点，跨日期变更线的视野�
   assert.equal(ctx.calls.filter(c => c.method === 'clearRect').length, 1)
   const moves = ctx.calls.filter(c => c.method === 'moveTo' || c.method === 'lineTo')
   assert.deepEqual(moves.map(({ method, args }) => [method, args[0]]), [
-    ['moveTo', 50], ['lineTo', 100], ['moveTo', 250], ['lineTo', 300]
+    ['moveTo', 50], ['lineTo', 100], ['lineTo', 250], ['lineTo', 300]
   ])
   assert.equal(moves[0].args[1], 200)
   assert.ok(moves[1].args[1] > 100 && moves[1].args[1] < 110)
   assert.equal(moves[3].args[1], 0)
   const strokes = ctx.calls.filter(c => c.method === 'stroke')
-  assert.deepEqual(strokes.slice(0, 4).map(c => [c.style, c.width]),
-    [['#FFFDF3', 7], ['#BE542A', 5], ['#FFFDF3', 7], ['#BE542A', 5]])
+  assert.deepEqual(strokes.slice(0, 2).map(c => [c.style, c.width]), [['#FFFDF3', 7], ['#BE542A', 5]])
   assert.ok(ctx.calls.findIndex(c => c.method === 'arc') > ctx.calls.indexOf(moves[3]))
   assert.deepEqual(ctx.calls.filter(c => c.method === 'arc').map(c => c.args.slice(0, 2)), [[50, 200], [300, 0]])
+  const midway = playbackFrame(createTrackPlayback(points.slice(1, 3)), 0.5)
+  assert.equal(midway.circles[1].longitude, 179.75)
 })
 
 test('视野尚未就绪或容器为零时保留上一个画面', () => {

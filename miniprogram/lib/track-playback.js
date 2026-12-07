@@ -1,23 +1,18 @@
 const stroke = { color: '#BE542A', width: 5, borderColor: '#FFFDF3', borderWidth: 1 }
 const FRAME_SAMPLES = 384
+const MAX_FIX_ACCURACY_M = 50
 
 function coordinate({ latitude, longitude }) {
   return { latitude, longitude }
 }
 
-function trackSegments(points, start = -Infinity, end = Infinity, project = coordinate) {
-  const segments = []
-  let line, previous
+function trackLine(points, start = -Infinity, end = Infinity, project = coordinate) {
+  const path = []
   for (const p of points) {
-    if (p.accuracy < 0 || p.accuracy > 50 || p.timestamp < start || p.timestamp > end) continue
-    if (!line || p.timestamp - previous.timestamp >= 60) {
-      line = { ...stroke, points: [] }
-      segments.push(line)
-    }
-    line.points.push(project(p))
-    previous = p
+    if (p.accuracy < 0 || p.accuracy > MAX_FIX_ACCURACY_M || p.timestamp < start || p.timestamp > end) continue
+    path.push(project(p))
   }
-  return segments
+  return { ...stroke, points: path }
 }
 
 function trackEnds(first, last) {
@@ -27,26 +22,27 @@ function trackEnds(first, last) {
   ]
 }
 
+function wrapLongitude(degrees) {
+  return Math.abs(degrees) <= 180 ? degrees : degrees - Math.sign(degrees) * 360
+}
+
 // Angular distances suffice here because only their relative lengths affect the animation.
 function legLength(a, b) {
   const longitudeScale = Math.cos((a.latitude + b.latitude) * Math.PI / 360)
-  return Math.hypot(b.latitude - a.latitude, (b.longitude - a.longitude) * longitudeScale)
+  return Math.hypot(b.latitude - a.latitude, wrapLongitude(b.longitude - a.longitude) * longitudeScale)
 }
 
 function createTrackPlayback(points, start, end) {
-  const segments = trackSegments(points, start, end, p => p)
+  const path = trackLine(points, start, end, p => p).points
   const legs = []
   let total = 0, movingSeconds = 0
-  for (const segment of segments) {
-    for (let i = 1; i < segment.points.length; i++) {
-      const from = segment.points[i - 1], to = segment.points[i]
-      const length = legLength(from, to)
-      if (!length) continue
-      const seconds = to.timestamp - from.timestamp
-      legs.push({ from, to, segment, length, traveled: total })
-      total += length
-      movingSeconds += seconds
-    }
+  for (let i = 1; i < path.length; i++) {
+    const from = path[i - 1], to = path[i]
+    const length = legLength(from, to)
+    if (!length) continue
+    legs.push({ from, to, length, traveled: total })
+    total += length
+    movingSeconds += to.timestamp - from.timestamp
   }
   if (!total) return null
   const averagePace = movingSeconds / total
@@ -57,8 +53,7 @@ function createTrackPlayback(points, start, end) {
     weight += leg.length * Math.max(0.75, Math.min(1.25, relativePace))
     leg.finish = weight
   }
-  const lastSegment = segments[segments.length - 1].points
-  return { legs, total, weight, first: segments[0].points[0], last: lastSegment[lastSegment.length - 1],
+  return { legs, total, weight, first: path[0], last: path[path.length - 1],
     stride: Math.ceil(legs.length / FRAME_SAMPLES) }
 }
 
@@ -75,30 +70,22 @@ function playbackFrame(playback, fraction) {
   const active = legs[low]
   const begin = low === 0 ? 0 : legs[low - 1].finish
   const portion = (target - begin) / (active.finish - begin)
-  const tip = { latitude: active.from.latitude + (active.to.latitude - active.from.latitude) * portion,
-    longitude: active.from.longitude + (active.to.longitude - active.from.longitude) * portion }
-
-  const lines = []
-  let segment, line
-  function appendPoint(point) {
-    const tail = line.points[line.points.length - 1]
-    if (tail.latitude !== point.latitude || tail.longitude !== point.longitude) line.points.push(coordinate(point))
+  const tip = fraction >= 1 ? last : {
+    latitude: active.from.latitude + (active.to.latitude - active.from.latitude) * portion,
+    longitude: wrapLongitude(active.from.longitude + wrapLongitude(active.to.longitude - active.from.longitude) * portion)
   }
-  function add(leg, point) {
-    if (segment !== leg.segment) {
-      if (segment) appendPoint(segment.points[segment.points.length - 1])
-      segment = leg.segment
-      line = { ...stroke, points: [coordinate(segment.points[0])] }
-      lines.push(line)
-    }
-    appendPoint(point)
+
+  const points = [coordinate(first)]
+  function appendPoint(point) {
+    const tail = points[points.length - 1]
+    if (tail.latitude !== point.latitude || tail.longitude !== point.longitude) points.push(coordinate(point))
   }
   // Only the animated trail is sampled. Its tip and progress use every original leg.
-  for (let i = 0; i < low; i += stride) add(legs[i], legs[i].to)
-  add(active, active.from)
-  add(active, tip)
+  for (let i = 0; i < low; i += stride) appendPoint(legs[i].to)
+  appendPoint(active.from)
+  appendPoint(tip)
   const percent = fraction >= 1 ? 100 : Math.min(99, Math.round(100 * (active.traveled + active.length * portion) / total))
-  return { lines, circles: trackEnds(first, fraction >= 1 ? last : tip), percent }
+  return { lines: [{ ...stroke, points }], circles: trackEnds(first, tip), percent }
 }
 
-module.exports = { trackSegments, trackEnds, createTrackPlayback, playbackFrame }
+module.exports = { trackLine, trackEnds, createTrackPlayback, playbackFrame }
