@@ -37,6 +37,12 @@
     <button wx:if="{{hasSavedLogin}}" class="quiet-button" bindtap="loadMe" disabled="{{!!busy}}">重试</button>
   </view>
 
+  <button class="contact-entry" open-type="contact" hover-class="contact-pressed" aria-label="联系客服">
+    <view class="contact-bubble" aria-hidden="true"><view class="contact-dots"></view></view>
+    <text>联系客服</text>
+    <view class="chevron" aria-hidden="true"></view>
+  </button>
+
   <navigator class="journal {{hasSavedLogin ? '' : 'cover'}}" url="/pages/run-stats/index" hover-class="journal-pressed">
     <view class="track-window" aria-hidden="true">
       <view class="track">
