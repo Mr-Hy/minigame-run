@@ -18,7 +18,7 @@ test('新玩家的成就册从零开始，实际秒数、距离和日期转换�
   const empty = albumView(null)
   assert.deepEqual(empty, albumView(data))
   assert.equal(empty.recordTotal, 7)
-  assert.equal(empty.tierTotal, 16)
+  assert.equal(empty.tierTotal, 17)
   assert.equal(empty.unlocked, 0)
 
   data.records.longest_distance = record(875, 'first-run')
@@ -29,6 +29,18 @@ test('新玩家的成就册从零开始，实际秒数、距离和日期转换�
   assert.equal(rows.find(row => row.key === 'fastest_5k').number, '1:01:35')
   assert.equal(formatAchievementValue('fastest_5k', 3695), '1小时1分35秒')
   assert.equal(formatAchievementValue('longest_distance', 2570), '2.57 公里')
+})
+
+test('首次分享只有一枚勋章，点亮后计入成就册总数', async () => {
+  const data = await emptyAlbum()
+  const locked = albumView(data).milestoneRows.find(row => row.key === 'first_share')
+  assert.deepEqual(locked.tiers.map(tier => tier.earned), [false])
+  data.milestones.first_share.value = 1
+  const album = albumView(data)
+  const earned = album.milestoneRows.find(row => row.key === 'first_share')
+  assert.deepEqual(earned.tiers.map(tier => tier.earned), [true])
+  assert.equal(earned.completed, true)
+  assert.equal(album.unlocked, 1)
 })
 
 test('一次跨多档时每个已达档位都计入总数，满级后保留累计成绩', async () => {

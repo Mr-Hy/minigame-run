@@ -58,16 +58,21 @@
         <view class="milestone-head">
           <view class="stamp"><image src="/assets/achievements/{{item.icon}}.png" mode="aspectFit" /></view>
           <view class="milestone-title-wrap"><text class="record-title">{{item.title}}</text>
-            <text class="tier-status" wx:if="{{state === 'ready'}}">{{item.completed ? '全部点亮' : '已点亮 ' + item.earnedCount + ' / ' + item.tiers.length}}</text>
+            <text class="tier-status" wx:if="{{state === 'ready' && item.tiers.length > 1}}">{{item.completed ? '全部点亮' : '已点亮 ' + item.earnedCount + ' / ' + item.tiers.length}}</text>
           </view>
-          <view wx:if="{{state === 'ready'}}" class="milestone-value"><text>{{item.number}}</text><text class="result-unit">{{item.unit}}</text></view>
+          <block wx:if="{{state === 'ready'}}">
+            <view wx:if="{{item.tiers.length === 1}}" class="tier {{item.completed ? 'tier-earned' : ''}}">
+              <view class="notch {{item.completed ? 'checked' : ''}}"></view><text>{{item.completed ? '已点亮' : '待点亮'}}</text>
+            </view>
+            <view wx:else class="milestone-value"><text>{{item.number}}</text><text class="result-unit">{{item.unit}}</text></view>
+          </block>
         </view>
         <text class="milestone-rule">{{item.rule}}</text>
-        <block wx:if="{{state === 'ready'}}">
+        <block wx:if="{{state === 'ready' && item.tiers.length > 1}}">
           <view class="progress-track"><view class="progress-fill" style="width: {{item.percent}}%"></view></view>
           <text wx:if="{{!item.completed}}" class="next-tier">下一枚勋章 · {{item.next}}</text>
         </block>
-        <view class="tiers">
+        <view wx:if="{{item.tiers.length > 1}}" class="tiers">
           <view wx:for="{{item.tiers}}" wx:for-item="tier" wx:key="target" class="tier {{tier.earned ? 'tier-earned' : ''}}">
             <view class="notch {{tier.earned ? 'checked' : ''}}"></view><text>{{tier.label}}</text>
           </view>
@@ -75,7 +80,7 @@
       </view>
     </view>
 
-    <view class="footnote">成就从功能启用后的实跑结算开始记录。</view>
+    <view class="footnote">跑步和领地成就从功能启用后的实跑结算开始记录。</view>
   </block>
   <view wx:elif="{{state === 'loading'}}" class="loading-case" aria-hidden="true"><view></view><view></view><view></view></view>
 </view>

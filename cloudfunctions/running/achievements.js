@@ -7,7 +7,8 @@ const THRESHOLDS = {
   total_distance: [10000, 50000, 100000, 500000],
   running_days: [3, 7, 30, 100],
   total_gain: [10000, 50000, 200000, 1000000],
-  capture_runs: [1, 5, 20, 100]
+  capture_runs: [1, 5, 20, 100],
+  first_share: [1]
 }
 
 function achievementKey(player, week = '') {
@@ -18,7 +19,7 @@ function emptyState() {
   return {
     records: { longest_distance: null, fastest_1k: null, fastest_5k: null, largest_gain: null,
       largest_capture: null, best_week: null, peak_area: null },
-    totals: { total_distance: 0, running_days: 0, total_gain: 0, capture_runs: 0 }
+    totals: { total_distance: 0, running_days: 0, total_gain: 0, capture_runs: 0, first_share: 0 }
   }
 }
 
@@ -26,9 +27,20 @@ async function achievements(repo, player) {
   const state = await repo.get(achievementKey(player)) || emptyState()
   const milestones = {}
   for (const [key, thresholds] of Object.entries(THRESHOLDS)) {
-    milestones[key] = { value: state.totals[key], thresholds }
+    milestones[key] = { value: state.totals[key] ?? 0, thresholds }
   }
   return { records: state.records, milestones }
+}
+
+function recordShare(repo, player) {
+  const key = achievementKey(player)
+  return repo.transaction(async tx => {
+    const state = await tx.get(key) || emptyState()
+    if (state.totals.first_share) return { unlocked: false }
+    state.totals.first_share = 1
+    await tx.set(key, state)
+    return { unlocked: true }
+  })
 }
 
 function rounded(value, scale) {
@@ -73,6 +85,7 @@ async function publishAchievements(tx, result, performance) {
   }
 
   const totals = {
+    ...state.totals,
     total_distance: rounded(state.totals.total_distance + distance, DISTANCE_UNITS),
     running_days: state.totals.running_days + Number(newDay),
     total_gain: rounded(state.totals.total_gain + performance.largest_gain, AREA_UNITS),
@@ -88,4 +101,4 @@ async function publishAchievements(tx, result, performance) {
   return updates
 }
 
-module.exports = { achievements, runPerformance, publishAchievements }
+module.exports = { achievements, recordShare, runPerformance, publishAchievements }

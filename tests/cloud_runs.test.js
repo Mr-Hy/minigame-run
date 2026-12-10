@@ -859,6 +859,22 @@ test('失地边界按需复用不可变结果块，保留孔，超出点数或�
   assert.deepEqual(reads, [])
 })
 
+test('首次分享按账号只解锁一次，并发完赛保留分享和跑步成就', async () => {
+  const runs = createRuns(repository(), grid)
+  await runs.start('A', 'shared-run', 1000, loop[0])
+  const [result, ...shares] = await Promise.all([
+    runs.finish('A', 'shared-run', 1120, loop),
+    runs.recordShare('A'), runs.recordShare('A')
+  ])
+  assert.equal(shares.filter(share => share.unlocked).length, 1)
+  assert.ok(!result.achievement_updates.milestones.some(row => row.key === 'first_share'))
+  const state = await runs.achievements('A')
+  assert.deepEqual(state.milestones.first_share, { value: 1, thresholds: [1] })
+  assert.equal(state.records.longest_distance.run_id, 'shared-run')
+  assert.deepEqual(await runs.recordShare('A'), { unlocked: false })
+  assert.deepEqual((await runs.achievements('B')).milestones.first_share, { value: 0, thresholds: [1] })
+})
+
 test('成就按有效完赛日和北京时间周累计，补传、并发、平纪录和重复结算均只记一次', async () => {
   const runs = createRuns(repository(), grid)
   const monday = Date.parse('2026-11-23T00:00:00+08:00') / 1000
@@ -870,7 +886,7 @@ test('成就按有效完赛日和北京时间周累计，补传、并发、平�
   }
   const empty = await runs.achievements('A')
   assert.ok(Object.values(empty.records).every(value => value === null))
-  assert.deepEqual(Object.values(empty.milestones).map(metric => metric.value), [0, 0, 0, 0])
+  assert.ok(Object.values(empty.milestones).every(metric => metric.value === 0))
 
   const first = await straight('sunday-long', monday - 1, 5000, 25)
   assert.equal(first.valid_loop, false)

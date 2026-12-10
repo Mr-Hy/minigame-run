@@ -18,7 +18,9 @@ const milestones = [
   { key: 'total_gain', title: '累计圈地面积', icon: 'gain', kind: 'area',
     rule: '新占与夺得的面积都计入，失地后仍保留进度。', thresholds: [10000, 50000, 200000, 1000000] },
   { key: 'capture_runs', title: '累计成功夺地次数', icon: 'capture', kind: 'count',
-    rule: '一趟成功夺地计一次，同一趟夺下多块也只计一次。', thresholds: [1, 5, 20, 100] }
+    rule: '一趟成功夺地计一次，同一趟夺下多块也只计一次。', thresholds: [1, 5, 20, 100] },
+  { key: 'first_share', title: '首次分享', icon: 'share', kind: 'count',
+    rule: '在个人中心首次发起好友分享时点亮，每位跑者限一次。', thresholds: [1] }
 ]
 
 const definitions = new Map(records.concat(milestones).map(item => [item.key, item]))

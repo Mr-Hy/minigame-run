@@ -111,6 +111,7 @@ function createHandler(grid, runs, accounts, lossNotices, now = () => Date.now()
           return { ...land, ...account, running_summary, avatar_display_url }
         }
         case 'achievements': return await runs.achievements(player_id)
+        case 'recordShare': return await runs.recordShare(player_id)
         case 'runStats':
         case 'runHistory': return await runs[action](player_id, event, now())
         case 'lossReports': {

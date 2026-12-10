@@ -200,6 +200,7 @@ module.exports = {
   }, player),
   me: () => authenticated('me'),
   achievements: player => authenticated('achievements', {}, player),
+  recordShare: player => authenticated('recordShare', {}, player),
   runStats: (query, player) => authenticated('runStats', query, player),
   runHistory: (query, player) => authenticated('runHistory', query, player),
   shareStandings: (id, player) => authenticated('shareStandings', { run_id: id }, player),

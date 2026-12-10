@@ -57,6 +57,48 @@ test('已登录跑者从个人中心打开地图，开发版与体验版可见�
   assert.deepEqual(events, ['/pages/run/index'])
 })
 
+test('好友分享即时返回跑步邀请，游客可分享，已登录跑者只同步一次', async t => {
+  messages(t)
+  let player = ''
+  t.mock.method(api, 'savedPlayerId', () => player)
+  let resolveShare
+  const record = t.mock.method(api, 'recordShare', () => new Promise(resolve => { resolveShare = resolve }))
+  const page = pageFrom(personalCenter)
+  const card = page.onShareAppMessage({ from: 'button' })
+  assert.equal(card.path, '/pages/run/index')
+  assert.ok(card.title && card.imageUrl)
+  assert.equal(record.mock.callCount(), 0)
+  player = 'runner-A'
+  assert.deepEqual(page.onShareAppMessage({ from: 'menu' }), card)
+  page.onShareAppMessage({ from: 'button' })
+  assert.deepEqual(record.mock.calls.map(call => call.arguments), [[player]])
+  resolveShare({ unlocked: true })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(page.data.shareUnlockedFor, player)
+  page.onShareAppMessage({ from: 'button' })
+  assert.equal(record.mock.callCount(), 1)
+})
+
+test('成就同步失败可单独重试，切换账号后不会沿用旧分享', async t => {
+  messages(t)
+  let player = 'runner-A'
+  t.mock.method(api, 'savedPlayerId', () => player)
+  const record = t.mock.method(api, 'recordShare', async () => { throw new Error('网络错误') })
+  const page = pageFrom(personalCenter)
+  page.onShareAppMessage({ from: 'button' })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(page.data.shareRetryFor, player)
+  player = 'runner-B'
+  await page.retryShareSync()
+  assert.equal(record.mock.callCount(), 1)
+  player = 'runner-A'
+  record.mock.mockImplementation(async () => ({ unlocked: false }))
+  await page.retryShareSync()
+  assert.equal(page.data.shareRetryFor, '')
+  assert.equal(page.data.shareUnlockedFor, '')
+  assert.deepEqual(record.mock.calls.map(call => call.arguments), [[player], [player]])
+})
+
 test('同意隐私指引并选取头像后才登录，原生弹层取消后可以再次选择', async t => {
   const events = messages(t)
   t.mock.method(api, 'playerId', () => '')

@@ -184,7 +184,7 @@ test('running routes use the WeChat caller, preserve map ownership and keep trac
   const other = await call('login', { avatar_base64 }, bob)
   const expected = { expected_player: account.player_id }
   for (const action of ['login', 'map', 'leaderboard', 'me', 'start', 'append', 'finish', 'getRun', 'logout', 'updateAvatar', 'updateNickname',
-    'achievements', 'lossReports', 'lossReportBoundary', 'subscribeLossNotice', 'shareStandings']) {
+    'achievements', 'recordShare', 'lossReports', 'lossReportBoundary', 'subscribeLossNotice', 'shareStandings']) {
     const { error } = await call(action, expected, bob)
     assert.equal(error.status, 409, action)
     assert.equal(error.code, 'account_changed', action)
@@ -215,6 +215,10 @@ test('running routes use the WeChat caller, preserve map ownership and keep trac
   assert.ok(standings.provinces[0].distance_m > 399)
   assert.equal(standings.provinces[0].total_distance_m, standings.provinces[0].distance_m)
   assert.equal((await call('achievements', {}, {})).error.code, 'login_required')
+  assert.equal((await call('recordShare', {}, {})).error.code, 'login_required')
+  assert.deepEqual(await call('recordShare', { player_id: other.player_id }), { unlocked: true })
+  assert.equal((await call('achievements')).milestones.first_share.value, 1)
+  assert.equal((await call('achievements', {}, bob)).milestones.first_share.value, 0)
   assert.equal((await call('achievements', { player_id: other.player_id })).records.peak_area.run_id, run_id)
   assert.equal((await call('achievements', { player_id: account.player_id }, bob)).records.peak_area, null)
   assert.deepEqual((await call('getRun', { run_id, include_points: false })).result.achievement_updates,

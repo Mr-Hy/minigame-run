@@ -10,7 +10,7 @@ function runningTotals(summary) {
 Page({
   data: {
     hasSavedLogin: false, playerId: '', name: '', avatar: '', loadedAvatar: '', loading: false, busy: '', error: '',
-    me: null, running: null, runnerNumber: '', manageOpen: false,
+    me: null, running: null, runnerNumber: '', manageOpen: false, shareUnlockedFor: '', shareRetryFor: '',
     showRunTest: false, editingNickname: false, nicknameDraft: '', nicknameError: ''
   },
 
@@ -24,6 +24,32 @@ Page({
     if (!this.data.busy) return this.loadMe()
   },
   onUnload() { this._read++; this._unloaded = true },
+
+  onShareAppMessage({ from } = {}) {
+    const player = api.savedPlayerId()
+    if (player && (from === 'button' || from === 'menu')) this.syncShare(player)
+    return { title: '一起跑步出圈，用脚步圈下你的领地', path: '/pages/run/index', imageUrl: '/assets/run-poster-runner.png' }
+  },
+
+  async syncShare(player) {
+    if (this._sharingFor === player || this._shareRecordedFor === player) return
+    this._sharingFor = player
+    try {
+      const { unlocked } = await api.recordShare(player)
+      if (this._unloaded || player !== api.savedPlayerId()) return
+      this._shareRecordedFor = player
+      this.setData({ shareRetryFor: '', shareUnlockedFor: unlocked ? player : '' })
+    } catch {
+      if (!this._unloaded && player === api.savedPlayerId()) this.setData({ shareRetryFor: player })
+    } finally {
+      if (this._sharingFor === player) this._sharingFor = ''
+    }
+  },
+
+  retryShareSync() {
+    const player = this.data.shareRetryFor
+    if (player && player === api.savedPlayerId()) return this.syncShare(player)
+  },
 
   async loadMe() {
     const read = ++this._read

@@ -7,7 +7,7 @@ const { provinceDistances, groupCityDistances, claimedProvinceUnits, addLand, ad
 const { catalog } = require('./regions')
 const { buildLossReports, publishLossReports, lossReports, lossReportBoundary } = require('./reports')
 const { runStats, runHistory, runPeriod, historyMetrics } = require('./run-statistics')
-const { achievements, runPerformance, publishAchievements } = require('./achievements')
+const { achievements, recordShare, runPerformance, publishAchievements } = require('./achievements')
 const { queryLandIndex } = require('./land-index')
 const { settleInBounds } = require('./land-settlement')
 
@@ -360,6 +360,7 @@ function createRuns(repo, grid) {
   return {
     start, get, territories, playerSummary, scoreBaseline, shareStandings,
     achievements: player => achievements(repo, player),
+    recordShare: player => recordShare(repo, player),
     runningSummary: player => runStats(repo, unpack, player),
     runStats: (player, event, now) => runStats(repo, unpack, player, runPeriod(event, now)),
     runHistory: (player, event, now) => runHistory(repo, unpack, player, runPeriod(event, now), event.bucket, event.cursor),

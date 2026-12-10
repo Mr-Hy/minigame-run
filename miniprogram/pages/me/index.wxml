@@ -62,11 +62,20 @@
     </view>
   </navigator>
 
-  <navigator class="achievement-entry" url="/pages/achievements/index" hover-class="achievement-pressed">
+  <navigator class="achievement-entry" url="/pages/achievements/index{{shareUnlockedFor && shareUnlockedFor === playerId ? '?tab=milestones' : ''}}" hover-class="achievement-pressed">
     <image class="achievement-medal" src="/assets/achievement-medal.png" mode="aspectFit" aria-hidden="true" />
-    <view class="land-copy"><text class="row-title">我的成就</text><text class="row-detail">个人最佳纪录与累计里程碑</text></view>
+    <view class="land-copy"><text class="row-title">我的成就</text><text class="row-detail">{{shareUnlockedFor && shareUnlockedFor === playerId ? '已解锁「首次分享」' : '个人最佳纪录与累计里程碑'}}</text></view>
     <view class="chevron"></view>
   </navigator>
+
+  <button class="share-invite" open-type="share" hover-class="share-invite-pressed" aria-label="分享给好友">
+    <view class="share-stripes" aria-hidden="true"></view>
+    <text class="share-label">分享给好友</text>
+    <view class="share-arrow" aria-hidden="true"></view>
+  </button>
+  <view wx:if="{{shareRetryFor && shareRetryFor === playerId}}" class="error-row">
+    <text>分享成就同步失败</text><button class="quiet-button" bindtap="retryShareSync">重新同步</button>
+  </view>
 
   <text class="section-title">我的领地</text>
   <view class="land-panel">
