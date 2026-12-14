@@ -2,8 +2,8 @@
 
 const { performance } = require('node:perf_hooks')
 const { measureRunTrack, runLand } = require('./track')
-const { initialPoints, preparePoints, discardPoints, readPoints } = require('./point-storage')
-const { runPage, receiptSummary } = require('./run-page')
+const { initialPoints, canAppendTail, preparePoints, discardPoints, readPoints } = require('./point-storage')
+const { runPage, receiptPage, receiptSummary, readReceipt } = require('./run-page')
 const { keyFor, pack, unpack, readRunResult, BLOCK_BYTES, BLOCK_BATCH } = require('./value-storage')
 const { FIRST_DELAY_MS, createLandJobs } = require('./land-jobs')
 const { measureProvinces, groupCityDistances, claimedProvinceUnits, addLand, addDistance, publishScores,
@@ -86,7 +86,7 @@ function createRuns(repo, grid, options = {}) {
     })
   }
 
-  async function changeRun(player, runId, batch, endedAt) {
+  async function changeRun(player, runId, batch, endedAt, readResult = readRunResult) {
     const key = keyFor('r', runId)
     const finishing = endedAt !== null
     const started = performance.now()
@@ -96,10 +96,15 @@ function createRuns(repo, grid, options = {}) {
       if (run.discarded_at != null || run.ended_at !== null) {
         if (!finishing) fail(409, 'run_finished', '这场跑步已结束，可查询首次结算结果')
         if (run.discarded_at != null) return run.result?.value ?? discardedResult
-        return landJobs.pending(key) || readRunResult(repo, run.result)
+        return landJobs.pending(key) || readResult(repo, run.result)
       }
       if (finishing && endedAt < run.started_at) {
         fail(400, 'invalid_end_time', '结束时间早于开始时间')
+      }
+      if (!finishing && canAppendTail(run.points, batch)) {
+        const count = run.point_count + batch.length
+        if (await repo.appendTail(key, run.revision, count, batch)) return { ...summary(run), point_count: count }
+        continue
       }
       let prepared, track
       try {
@@ -405,7 +410,10 @@ function createRuns(repo, grid, options = {}) {
       lossReportBoundary(repo, unpack, player, id, index, entry?.report)),
     leaderboard,
     append: (player, id, batch) => changeRun(player, id, batch, null),
-    finish: (player, id, endedAt, batch = []) => changeRun(player, id, batch, endedAt)
+    async finish(player, id, endedAt, batch = [], { paged = false } = {}) {
+      const result = await changeRun(player, id, batch, endedAt, paged ? readReceipt : readRunResult)
+      return paged ? receiptPage(result) : result
+    }
   }
 }
 

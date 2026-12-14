@@ -1,6 +1,8 @@
 const test = require('node:test')
 const assert = require('node:assert/strict')
 const { buildLandIndex, updateLandIndex, queryLandIndex, compareOrder, indexHead } = require('../cloudfunctions/running/land-index')
+const { Grid } = require('../cloudfunctions/running/geometry')
+const { createMapView } = require('../cloudfunctions/running/map-view')
 
 const pack = (_, value) => ({ value }), unpack = (_, data) => data.value
 const world = [[-1e7, -1e7, 1e7, 1e7]]
@@ -155,6 +157,33 @@ test('索引摘要有大小上限，未包含的分支按视野补读，更新�
   const fresh = new Map(Object.entries(indexHead(next, loaded)))
   const rows = await queryLandIndex(repo, next, world, unpack, undefined, fresh)
   assert.deepEqual(byId(rows), [...lands.slice(0, -1), last])
+})
+
+test('地图复用摘要之外的分支，易主后只补读变化的分支和地块', async () => {
+  const repo = repository(), grid = new Grid()
+  const view = createMapView(repo, grid), branches = new Map()
+  const lands = Array.from({ length: 128 }, (_, i) => land(i, i * 25, 0))
+  async function publish(root, removed, added) {
+    const viewRoot = await updateLandIndex(repo, root, removed, added, pack, branches)
+    // A partial head forces a read of the visible branches below the root.
+    return { viewRoot, viewHead: { [viewRoot.key]: branches.get(viewRoot.key) } }
+  }
+  const map = await publish(null, [], lands)
+  const cold = await view(map, grid.defaultBounds())
+  assert.equal(cold.territories.length, 31)
+  assert.ok(repo.reads.filter(key => key.startsWith('i')).length > 1)
+  assert.ok(!repo.reads.includes(map.viewRoot.key))
+  repo.reads.length = 0
+  assert.deepEqual(await view(map, grid.defaultBounds()), cold)
+  assert.deepEqual(repo.reads, [])
+
+  const changed = { ...lands[0], owner: 'new' }
+  const next = await publish(map.viewRoot, [lands[0]], [changed])
+  repo.reads.length = 0
+  const fresh = await view(next, grid.defaultBounds())
+  assert.equal(fresh.territories[0].owner, 'new')
+  assert.deepEqual(fresh.territories.slice(1), cold.territories.slice(1))
+  assert.deepEqual(repo.reads.map(key => key[0]), ['i', 't'])
 })
 
 test('密集轮廓按字节拆批，同一批次缺块时不返回残缺地图', async () => {

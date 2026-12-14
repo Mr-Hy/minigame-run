@@ -4,8 +4,8 @@ const { performance } = require('node:perf_hooks')
 const { queryLandRefs, readLands } = require('./land-index')
 const { unpack } = require('./value-storage')
 
-// A land key hashes its complete payload. Never cache the current root,
-// credentials or profiles. Bound warm-instance memory even on a world view.
+// Branches and lands use distinct content-hashed keys and share one budget.
+// Every request still selects its own map root, session and profiles.
 const CACHE_BYTES = 4 * 1024 * 1024
 const CACHE_ENTRIES = 2048
 
@@ -13,32 +13,44 @@ function createMapView(repo, grid) {
   const cache = new Map()
   let bytes = 0
 
-  function remember(ref, land) {
-    if (cache.has(ref.key) || !(ref.bytes <= CACHE_BYTES)) return
-    while (bytes + ref.bytes > CACHE_BYTES || cache.size >= CACHE_ENTRIES) {
+  function recall(key) {
+    const hit = cache.get(key)
+    if (!hit) return
+    cache.delete(key)
+    cache.set(key, hit)
+    return hit.value
+  }
+
+  function remember(key, value, size) {
+    if (cache.has(key) || !(size <= CACHE_BYTES)) return
+    while (bytes + size > CACHE_BYTES || cache.size >= CACHE_ENTRIES) {
       const oldest = cache.keys().next().value
       bytes -= cache.get(oldest).bytes
       cache.delete(oldest)
     }
-    cache.set(ref.key, { land, bytes: ref.bytes })
-    bytes += ref.bytes
+    cache.set(key, { value, bytes: size })
+    bytes += size
+  }
+
+  const branchCache = {
+    get: recall,
+    set(key, children) {
+      remember(key, children, Buffer.byteLength(JSON.stringify(children)))
+    }
   }
 
   async function load(refs, timing) {
     const lands = [], missing = []
     for (const ref of refs) {
-      const hit = cache.get(ref.key)
-      if (!hit) missing.push(ref)
-      else {
-        cache.delete(ref.key)
-        cache.set(ref.key, hit)
-        lands.push(hit.land)
-      }
+      const land = recall(ref.key)
+      if (land) lands.push(land)
+      else missing.push(ref)
     }
     timing.cached = lands.length
     const fetched = await readLands(repo, missing, unpack)
     for (const [i, land] of fetched.entries()) {
-      remember(missing[i], land)
+      const { key, bytes } = missing[i]
+      remember(key, land, bytes)
       lands.push(land)
     }
     return lands
@@ -48,7 +60,7 @@ function createMapView(repo, grid) {
     const start = performance.now()
     const boxes = grid.viewportBoxes(bounds)
     const head = new Map(Object.entries(map.viewHead || {}))
-    const refs = await queryLandRefs(repo, map.viewRoot, boxes, undefined, head)
+    const refs = await queryLandRefs(repo, map.viewRoot, boxes, undefined, head, branchCache)
     const players = [...new Set(refs.map(ref => ref.owner))]
     const io = performance.now()
     timing.index_ms = Math.round(io - start)

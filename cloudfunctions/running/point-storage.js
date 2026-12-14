@@ -10,6 +10,17 @@ function initialPoints(first) {
   return { blocks: [], tail: [first] }
 }
 
+// A strictly newer batch that cannot seal a block needs no merge or block writes.
+function canAppendTail({ blocks, tail }, batch) {
+  if (!batch.length || tail.length + batch.length >= BLOCK_SIZE) return false
+  let last = tail.at(-1)?.timestamp ?? blocks.at(-1)?.last
+  for (const point of batch) {
+    if (point.timestamp <= last) return false
+    last = point.timestamp
+  }
+  return true
+}
+
 function betterFix(a, b) {
   if (a.accuracy !== b.accuracy) return a.accuracy < b.accuracy
   if (a.latitude !== b.latitude) return a.latitude < b.latitude
@@ -137,4 +148,4 @@ async function discardPoints(tx, ref) {
   for (const { id } of ref.blocks) await tx.remove(id)
 }
 
-module.exports = { initialPoints, preparePoints, readPoints, discardPoints }
+module.exports = { initialPoints, canAppendTail, preparePoints, readPoints, discardPoints }

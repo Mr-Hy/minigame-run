@@ -70,6 +70,16 @@ function createRepository(db) {
 
   return {
     ...records,
+    async appendTail(key, revision, count, points) {
+      // The revision also changes on finish, corrections and block rollover.
+      const { stats } = await db.collection(COLLECTION).where({ _id: key, 'value.revision': revision })
+        .update({ data: {
+          'value.points.tail': db.command.push(points),
+          'value.point_count': count,
+          'value.revision': revision + 1
+        } })
+      return stats.updated === 1
+    },
     async getMapView(key, includeHead = false) {
       const { data } = await db.collection(COLLECTION).doc(key).field({
         'value.origin': true, 'value.revision': true, 'value.next_id': true,
@@ -102,12 +112,14 @@ function createRepository(db) {
     async inlineRunTotals(player, boundaries) {
       const $ = db.command.aggregate
       const metrics = '$value.result.value.'
-      const output = { count: $.sum(1), distance_m: $.sum(metrics + 'distance_m'),
+      // Count missing summaries in the same pass. A packed result can also
+      // have inline metrics, so the block list alone cannot identify them.
+      const missing = $.eq([$.ifNull([metrics + 'distance_m', null]), null])
+      const output = { rows: $.sum(1), count: $.sum($.cond([missing, 0, 1])), distance_m: $.sum(metrics + 'distance_m'),
         duration_s: $.sum(metrics + 'duration_s'), longest_distance_m: $.max(metrics + 'distance_m'),
         best_pace_s_per_km: $.min(metrics + 'pace_s_per_km') }
       const query = db.collection(COLLECTION).aggregate().match({
-        'value.player_id': player, 'value.ended_at': db.command.gte(0),
-        'value.result.value.distance_m': db.command.exists(true)
+        'value.player_id': player, 'value.ended_at': db.command.gte(0)
       })
       // The outside bucket contributes to the lifetime total without returning individual runs.
       const grouped = boundaries ? query.bucket({ groupBy: '$value.ended_at', boundaries, default: 'outside', output })

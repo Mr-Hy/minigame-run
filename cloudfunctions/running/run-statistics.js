@@ -82,21 +82,25 @@ async function runStats(repo, unpack, player, window) {
     bucket.distance_m += part.distance_m
     bucket.duration_s += part.duration_s
   }
-  const [groups, firstPacked] = await Promise.all([
-    repo.inlineRunTotals(player, boundaries), repo.personalRunRows(player, { packedOnly: true }, null, 100)
-  ])
-  for (const group of groups) add(boundaries ? boundaries.indexOf(group._id) : -1, group)
-  // A large settlement stores its result in immutable blocks. Only these records need unpacking.
-  let packed = firstPacked
-  for (;;) {
+  const groups = await repo.inlineRunTotals(player, boundaries)
+  let remaining = 0
+  for (const group of groups) {
+    remaining += group.rows - group.count
+    if (group.count) add(boundaries ? boundaries.indexOf(group._id) : -1, group)
+  }
+  let before = null
+  while (remaining > 0) {
+    const limit = Math.min(remaining, 100)
+    const packed = await repo.personalRunRows(player, { packedOnly: true }, before, limit)
     for (const run of packed) {
       const result = await unpack(repo, run.result)
       const index = boundaries ? boundaries.findIndex((start, i) => run.ended_at >= start && run.ended_at < boundaries[i + 1]) : -1
       add(index, { count: 1, duration_s: result.duration_s, distance_m: result.distance_m,
         longest_distance_m: result.distance_m, best_pace_s_per_km: result.pace_s_per_km })
     }
-    if (packed.length < 100) break
-    packed = await repo.personalRunRows(player, { packedOnly: true }, packed[packed.length - 1], 100)
+    if (packed.length < limit) break
+    remaining -= packed.length
+    before = packed[packed.length - 1]
   }
   if (!window) return withAverages(lifetime)
   return { start: window.start, end: window.end, can_previous: window.can_previous,

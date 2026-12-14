@@ -1,6 +1,5 @@
 const { performance } = require('node:perf_hooks')
 const { playerId } = require('./accounts')
-const { receiptPage } = require('./run-page')
 const { catalog } = require('./regions')
 const { scorePeriods } = require('./score-totals')
 const provinceNames = new Map(catalog.map(({ code, name }) => [code, name]))
@@ -45,7 +44,7 @@ function batch(samples) {
 
 async function mapData(bounds, grid, runs, accounts, context) {
   const start = performance.now()
-  const snapshot = await accounts.currentMap(context)
+  const { snapshot, profileLookup } = await accounts.currentMap(context)
   const timing = { session_ms: Math.round(performance.now() - start) }
   if (bounds === undefined) bounds = grid.defaultBounds()
   if (!bounds || !Number.isFinite(bounds.west) || !Number.isFinite(bounds.east) ||
@@ -56,7 +55,7 @@ async function mapData(bounds, grid, runs, accounts, context) {
   }
   const { west, south, east, north } = bounds
   const { territories } = await runs.territories(west, south, east, north,
-    { snapshot, profileLookup: accounts.profileLookup, timing })
+    { snapshot, profileLookup, timing })
   const result = { coordinate_system: 'gcj02', origin: grid.origin, bounds: { west, south, east, north }, territories }
   const elapsed = Math.round(performance.now() - start)
   if (elapsed >= 300 || territories.length >= 100) {
@@ -151,7 +150,8 @@ function createHandler(grid, runs, accounts, lossNotices, now = () => Date.now()
           }
           if (action === 'append') return await runs.append(player_id, id, batch(event.points))
           const end = number(event.ended_at, 'ended_at', 0, MAX_TIME)
-          return receiptPage(await runs.finish(player_id, id, end, batch(event.points === undefined ? [] : event.points)))
+          const points = batch(event.points === undefined ? [] : event.points)
+          return await runs.finish(player_id, id, end, points, { paged: true })
         }
         default: fail('not_found', '未知的云函数操作', 404)
       }

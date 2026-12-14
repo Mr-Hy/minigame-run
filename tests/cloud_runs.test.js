@@ -27,6 +27,15 @@ function repository() {
     async getDocuments(keys) {
       return new Map(keys.filter(key => docs.has(key)).map(key => [key, structuredClone(docs.get(key))]))
     },
+    appendTail(key, revision, count, points) {
+      return this.transaction(async tx => {
+        const run = await tx.get(key)
+        if (run.revision !== revision) return false
+        run.points.tail.push(...points)
+        await tx.set(key, { ...run, revision: revision + 1, point_count: count })
+        return true
+      })
+    },
     async dueLandSettlements(now, limit) {
       return [...docs].filter(([, row]) => row.land_due_at <= now)
         .sort(([, a], [, b]) => a.land_due_at - b.land_due_at).slice(0, limit).map(([key]) => key)

@@ -323,7 +323,7 @@ async function readLevel(repo, refs) {
   return nodes
 }
 
-async function queryLandRefs(repo, root, boxes, onSkipped, loadedBranches = new Map()) {
+async function queryLandRefs(repo, root, boxes, onSkipped, loadedBranches = new Map(), branchCache) {
   function matches(ref) {
     const [left, bottom, right, top] = ref.bbox
     if (boxes.some(box => left <= box[2] && right >= box[0] && bottom <= box[3] && top >= box[1])) return true
@@ -335,11 +335,22 @@ async function queryLandRefs(repo, root, boxes, onSkipped, loadedBranches = new 
   // Sibling leaves always have the same depth.
   while (level.length && !isLand(level[0])) {
     const next = []
-    const nodes = await readLevel(repo, level.filter(ref => !loadedBranches.has(ref.key)))
+    const missing = []
+    for (const ref of level) {
+      if (loadedBranches.has(ref.key)) continue
+      // Pin hits before awaiting sibling reads, which can evict cached nodes.
+      const children = branchCache?.get(ref.key)
+      if (children) loadedBranches.set(ref.key, children)
+      else missing.push(ref)
+    }
+    const nodes = await readLevel(repo, missing)
     for (const { key } of level) {
       const children = loadedBranches.get(key) || nodes.get(key)?.children
       if (!children?.length) throw storageError()
-      loadedBranches.set(key, children)
+      if (nodes.has(key)) {
+        loadedBranches.set(key, children)
+        branchCache?.set(key, children)
+      }
       next.push(...children.filter(matches))
     }
     level = next

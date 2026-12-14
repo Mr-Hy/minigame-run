@@ -40,6 +40,10 @@ function receiptSummary(result) {
   return { ...summary, result_cursor: cursorFor(result.run_id, !!result.land_pending, 0, 'result') }
 }
 
+function readReceipt(repo, ref) {
+  return ref.value?.result_cursor ? ref.value : readRunResult(repo, ref)
+}
+
 async function runPage(repo, run, summary, includePoints, cursor) {
   const version = run.ended_at == null ? run.revision : 'finished'
   const [, expected, offset, kind] = cursor == null ? [null, version, 0, 'points'] : decodeCursor(run.run_id, cursor)
@@ -62,7 +66,7 @@ async function runPage(repo, run, summary, includePoints, cursor) {
   const page = { ...summary }
   if (!offset) {
     page.result = null
-    if (run.result) page.result = run.result.value?.result_cursor ? run.result.value : await readRunResult(repo, run.result)
+    if (run.result) page.result = await readReceipt(repo, run.result)
   }
   if (!includePoints) return page
 
@@ -80,4 +84,4 @@ async function runPage(repo, run, summary, includePoints, cursor) {
   return page
 }
 
-module.exports = { runPage, receiptPage, receiptSummary }
+module.exports = { runPage, receiptPage, receiptSummary, readReceipt }

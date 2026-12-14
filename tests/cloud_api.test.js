@@ -29,6 +29,13 @@ function database() {
     return selected
   }
   const accumulator = op => expr => ({ [op]: expr })
+  function update(row, data) {
+    for (const [path, value] of Object.entries(data)) {
+      const keys = path.split('.'), field = keys.pop()
+      const target = keys.reduce((object, key) => object[key], row)
+      target[field] = typeof value === 'function' ? value(target[field]) : value
+    }
+  }
   function evaluate(expr, doc) {
     if (typeof expr === 'function') return expr(doc)
     if (expr === '$entries.subject') return doc.entries.map(entry => entry.subject)
@@ -39,9 +46,12 @@ function database() {
   const db = {
     command: {
       inc: amount => value => (value || 0) + amount,
+      push: items => array => array.concat(structuredClone(items)),
       aggregate: {
         push: accumulator('$push'), sum: accumulator('$sum'), max: accumulator('$max'), min: accumulator('$min'),
         size: expr => doc => evaluate(expr, doc).length,
+        ifNull: ([expr, fallback]) => doc => evaluate(expr, doc) ?? fallback,
+        eq: ([a, b]) => doc => evaluate(a, doc) === evaluate(b, doc),
         lt: ([a, b]) => doc => evaluate(a, doc) < evaluate(b, doc),
         in: ([val, arr]) => doc => evaluate(arr, doc).includes(evaluate(val, doc)),
         or: terms => doc => terms.some(term => evaluate(term, doc)),
@@ -68,7 +78,7 @@ function database() {
           update: async ({ data }) => {
             const doc = documents.get(key)
             if (!doc) return { stats: { updated: 0 } }
-            for (const [field, value] of Object.entries(data)) doc[field] = typeof value === 'function' ? value(doc[field]) : value
+            update(doc, data)
             return { stats: { updated: 1 } }
           },
           get: async () => {
@@ -109,9 +119,9 @@ function database() {
                   for (const [prop, expr] of Object.entries(bucket?.output || group)) {
                     if (prop === '_id') continue
                     const [[op, arg]] = Object.entries(expr)
-                    const value = typeof arg === 'number' ? arg : fields(row, arg.slice(1))
-                    if (op === '$sum') target[prop] = (target[prop] || 0) + value
-                    if (op === '$max') target[prop] = Math.max(target[prop] || 0, value)
+                    const value = evaluate(arg, row)
+                    if (op === '$sum') target[prop] = (target[prop] || 0) + (value ?? 0)
+                    if (op === '$max') target[prop] = Math.max(target[prop] || 0, value ?? 0)
                     if (op === '$min') target[prop] = value == null ? (target[prop] ?? null) : Math.min(target[prop] ?? Infinity, value)
                   }
                 }
@@ -144,6 +154,10 @@ function database() {
           const orders = []
           let limit = 100, projection
           return {
+            async update({ data }) {
+              for (const row of matches) update(row, data)
+              return { stats: { updated: matches.length } }
+            },
             orderBy(path, direction) {
               orders.push([path, direction === 'asc' ? 1 : -1])
               return this
@@ -655,7 +669,7 @@ test('个人跑步从有效里程满 300 米起记，按北京时间归档并汇
   }
 })
 
-test('同一完赛时间按编号稳定翻页，明细查询可以省略轨迹并保留完整分块结算', async () => {
+test('同一完赛时间按编号稳定翻页，明细查询可以省略轨迹并保留完整分块结算', async t => {
   const { createHash } = require('node:crypto')
   const { repo } = database()
   const grid = new Grid()
@@ -674,8 +688,11 @@ test('同一完赛时间按编号稳定翻页，明细查询可以省略轨迹�
   }
   const handle = createHandler(grid, createRuns(repo, grid), createAccounts(repo, {}), undefined, () => ended_at)
   const call = (action, fields) => handle({ action, ...fields }, who)
+  const history = t.mock.method(repo, 'personalRunRows')
   const week = await call('runStats')
   assert.equal(week.summary.count, 23)
+  assert.deepEqual((await call('me')).running_summary, week.lifetime)
+  assert.equal(history.mock.callCount(), 0, '分块结算已有统计摘要，无需再查历史明细')
   const first = await call('runHistory', { bucket: '2026-11-24' })
   assert.equal(first.runs.length, 20)
   assert.equal(first.runs[0].run_id, 'tie-22')
@@ -786,15 +803,17 @@ async function runApi(run_id, options) {
   return { repo, reads, grid, runs, call, player_id }
 }
 
-test('增量轨迹分批上传 3600 点，修正后清理旧块，舍弃后清空全部轨迹块', async () => {
+test('增量轨迹分批上传 3600 点，修正后清理旧块，舍弃后清空全部轨迹块', async t => {
   const { repo, reads, call } = await runApi('stationary')
   const key = 'r' + require('node:crypto').createHash('sha256').update('stationary').digest('hex').slice(0, 31)
   const points = Array.from({ length: 3600 }, (_, timestamp) => ({ latitude: 31, longitude: 121, accuracy: 5, timestamp }))
   await call('start', { first_point: points[0] })
+  const transactions = t.mock.method(repo, 'transaction')
   for (let i = 0; i < points.length; i += 120) {
     assert.equal((await call('append', { points: points.slice(i, i + 120) })).point_count, i + 120)
   }
   assert.deepEqual(reads.filter(Number.isInteger), [])
+  assert.ok(transactions.mock.callCount() <= 4, '顺序追加只在合并重复起点或封块时需要事务')
   const ids = async () => (await repo.get(key)).points.blocks.map(block => block.id)
   const before = await ids()
   points[123].accuracy = 1
@@ -809,9 +828,30 @@ test('增量轨迹分批上传 3600 点，修正后清理旧块，舍弃后清�
   assert.equal((await repo.get(key)).points, undefined)
 })
 
+test('顺序追加遇到并发补点会重新合并，遇到已完赛的版本不会再写轨迹', async t => {
+  const { repo, grid, call } = await runApi('tail-race')
+  const point = (timestamp, x, accuracy = 5) => ({ ...grid.toGeo(x, 0), timestamp, accuracy })
+  const first = point(0, 0), better = point(60, 200, 2), last = point(120, 400)
+  await call('start', { first_point: first })
+  const append = repo.appendTail
+  t.mock.method(repo, 'appendTail', async (...args) => {
+    await call('append', { points: [better] })
+    return append(...args)
+  }, { times: 1 })
+  const batch = [point(60, 215), last]
+  assert.equal((await call('append', { points: batch })).point_count, 3)
+  assert.equal((await call('append', { points: batch })).point_count, 3)
+  t.mock.method(repo, 'appendTail', async (...args) => {
+    assert.equal((await call('finish', { ended_at: 120 })).distance_m, 400)
+    return append(...args)
+  }, { times: 1 })
+  assert.equal((await call('append', { points: [point(130, 440)] })).error.code, 'run_finished')
+  assert.deepEqual((await call('getRun')).points, [first, better, last])
+})
+
 test('长跑分页逐页还原 14400 点和超大结算，拒绝失效、非法或错用的游标', async () => {
   const run_id = 'paged'
-  const { runs, call, player_id } = await runApi(run_id)
+  const { runs, call, player_id, reads } = await runApi(run_id)
   // A long jump per sample produces enough distinct kilometre marks to page the receipt.
   const points = Array.from({ length: 14400 }, (_, timestamp) =>
     ({ latitude: 0, longitude: timestamp % 2 ? 0.021 : 0, timestamp, accuracy: 3 }))
@@ -822,6 +862,9 @@ test('长跑分页逐页还原 14400 点和超大结算，拒绝失效、非法�
   const receipt = await call('finish', { ended_at: 14400 })
   assert.ok(receipt.result_cursor)
   assert.ok(Buffer.byteLength(JSON.stringify(receipt)) < 1024 * 1024)
+  reads.length = 0
+  assert.deepEqual(await call('finish', { ended_at: 14400 }), receipt)
+  assert.deepEqual(reads.filter(Number.isInteger), [], '重复完赛直接读摘要，不加载结算明细块')
   for (const fields of [{ cursor: live.next_cursor }, { cursor: 'bad' }]) {
     assert.equal((await call('getRun', fields)).error.code, 'invalid_cursor')
   }
@@ -902,8 +945,15 @@ test('地图 153 块地只需两轮读取，复用实例后改名、易主、退
   assert.deepEqual(events.slice(0, 2), ['session', 'done'])
   assert.deepEqual(events.slice(2, 5).sort(), ['profiles', 't100', 't53'])
   assert.deepEqual(events.slice(5), ['done', 'done', 'done'])
+  assert.deepEqual(repo.getProfiles.mock.calls[0].arguments[0], ['a' + owners[1].slice(3, 34)])
   events.length = 0
   await call('updateNickname', { nickname: '新昵称' })
+  const corner = grid.toGeo(21, 21)
+  const mine = await call('map', { bounds: { west: grid.origin.longitude, south: grid.origin.latitude,
+    east: corner.longitude, north: corner.latitude } })
+  assert.deepEqual(mine.territories.map(land => land.owner_display_name), ['新昵称'])
+  assert.deepEqual(events, ['session', 'done'])
+  events.length = 0
   const warm = await call('map')
   assert.equal(warm.territories[0].owner_display_name, '新昵称')
   assert.deepEqual(warm.territories.map(row => row.geometry), cold.territories.map(row => row.geometry))

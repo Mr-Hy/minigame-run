@@ -138,7 +138,7 @@ function createAccounts(repo, cloud) {
     const id = key(playerId(context))
     const docs = await repo.getDocuments([id, MAP_KEY])
     if (!signedIn(docs.get(id))) loginRequired()
-    return docs.get(MAP_KEY) || null
+    return { snapshot: docs.get(MAP_KEY) || null, profileLookup: players => profileLookup(players, docs) }
   }
 
   async function avatarDisplayUrl(fileID) {
@@ -270,15 +270,19 @@ function createAccounts(repo, cloud) {
     })
   }
 
-  async function profileLookup(players) {
-    const profiles = await repo.getProfiles(players.map(key))
+  async function profileLookup(players, known) {
+    const ids = players.map(key).filter(id => !known?.has(id))
+    const profiles = ids.length ? await repo.getProfiles(ids) : new Map()
     // A bounding box may hit a viewport inside a hole. Only a visible
     // owner needs a profile, even when the read was started speculatively.
-    return player => ownerInfo(player, profiles.get(key(player)))
+    return player => {
+      const id = key(player)
+      return ownerInfo(player, known?.get(id) ?? profiles.get(id))
+    }
   }
 
   return {
-    signIn, current, currentMap, avatarDisplayUrl, profileLookup, dispatchAvatarCleanup,
+    signIn, current, currentMap, avatarDisplayUrl, dispatchAvatarCleanup,
     async ownerProfile(player) {
       return ownerInfo(player, await repo.get(key(player)))
     },
