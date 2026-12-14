@@ -17,6 +17,10 @@ function fixture() {
   let tail = Promise.resolve()
   const repo = {
     async get(id) { return structuredClone(docs.get(id)) || null },
+    async dueAvatarCleanups(now, limit) {
+      return [...docs].filter(([, account]) => account.avatar_due_at <= now)
+        .sort(([, a], [, b]) => a.avatar_due_at - b.avatar_due_at).slice(0, limit).map(([id]) => id)
+    },
     transaction(work) {
       const result = tail.then(async () => {
         const changed = new Map()
@@ -45,6 +49,38 @@ function fixture() {
 }
 
 const picture = avatar_base64 => ({ avatar_base64 })
+
+test('显式登录不需要头像，同一微信身份并发首登只分配一个编号，退出后恢复不能激活账号', async () => {
+  const { accounts, files } = fixture()
+  await assert.rejects(accounts.login(ALICE), { code: 'login_required' })
+  const [first, retry, other] = await Promise.all([accounts.signIn(ALICE), accounts.signIn(ALICE), accounts.signIn(BOB)])
+  assert.deepEqual(first, retry)
+  assert.equal(first.avatar_url, '')
+  assert.equal(first.runner_number, 1)
+  assert.equal(other.runner_number, 2)
+  assert.equal(files.size, 0)
+  assert.deepEqual(await accounts.login(ALICE), first)
+  const renamed = await accounts.updateNickname(ALICE, { nickname: '河边的跑者' })
+  await accounts.logout(ALICE)
+  await assert.rejects(accounts.login(ALICE), { code: 'login_required' })
+  await assert.rejects(accounts.updateAvatar(ALICE, picture(PNG)), { code: 'login_required' })
+  assert.deepEqual(await accounts.signIn(ALICE), renamed)
+  const withAvatar = await accounts.updateAvatar(ALICE, picture(PNG))
+  assert.deepEqual(await accounts.signIn(ALICE), withAvatar)
+  assert.deepEqual([...files.keys()], [withAvatar.avatar_url])
+})
+
+test('已有账号从头像登录切换到显式登录时保留资料；已退出账号仍需主动登录', async () => {
+  const { accounts, repo } = fixture()
+  const active = await accounts.login(ALICE, picture(PNG))
+  const key = 'a' + active.player_id.slice(3, 34)
+  const legacy = { runner_number: active.runner_number, avatar_url: active.avatar_url, display_name: '河边跑者', retired: [] }
+  await repo.transaction(tx => tx.set(key, legacy))
+  assert.deepEqual(await accounts.signIn(ALICE), { ...active, display_name: legacy.display_name })
+  await repo.transaction(tx => tx.set(key, { ...legacy, avatar_url: '' }))
+  await assert.rejects(accounts.login(ALICE), { code: 'login_required' })
+  assert.deepEqual(await accounts.signIn(ALICE), { ...active, display_name: legacy.display_name, avatar_url: '' })
+})
 
 test('trusted cloud context owns the profile and gives each runner a stable number', async () => {
   const { accounts } = fixture()
@@ -115,6 +151,63 @@ test('concurrent replacements retain the winning upload and retire older files',
   assert.equal(files.has(first.avatar_url), false)
   assert.deepEqual([...files.keys()], [current.avatar_url])
   assert.equal((await accounts.ownerProfile(current.player_id)).owner_avatar_url, current.avatar_url)
+})
+
+test('更换头像和带头像登录已生效时，旧图删除失败不影响回执，后台分账号重试', async t => {
+  let now = 1700000000000
+  t.mock.method(Date, 'now', () => now)
+  const { accounts, repo, cloud, files } = fixture()
+  const alice = await accounts.login(ALICE, picture(PNG))
+  await accounts.login(BOB, picture(PNG))
+  const remove = cloud.deleteFile
+  cloud.deleteFile = async ({ fileList }) => {
+    if (fileList.includes(alice.avatar_url)) throw Error('offline')
+    return { fileList: [] }
+  }
+  const a = await accounts.updateAvatar(ALICE, picture(JPEG))
+  const b = await accounts.login(BOB, picture(WEBP))
+  assert.deepEqual(await accounts.current(ALICE), a)
+  assert.deepEqual(await accounts.current(BOB), b)
+  assert.equal(files.size, 4)
+  assert.deepEqual(await repo.dueAvatarCleanups(now, 10), [])
+
+  const worker = createAccounts(repo, cloud)
+  now += 60000
+  cloud.deleteFile = async args => args.fileList.includes(alice.avatar_url) ? { fileList: [] } : remove(args)
+  assert.deepEqual(await worker.dispatchAvatarCleanup(), { completed: 1, retry: 1 })
+  assert.deepEqual(await repo.dueAvatarCleanups(now, 10), [])
+  now += 60000
+  cloud.deleteFile = remove
+  const results = await Promise.all([worker.dispatchAvatarCleanup(), accounts.dispatchAvatarCleanup()])
+  assert.equal(results[0].completed + results[1].completed, 1)
+  assert.deepEqual([...files.keys()], [a.avatar_url, b.avatar_url])
+  assert.deepEqual(await repo.dueAvatarCleanups(Infinity, 10), [])
+})
+
+test('旧图清理期间再次换头像，旧任务只移除自己处理过的文件', async t => {
+  let now = 1700000000000
+  t.mock.method(Date, 'now', () => now)
+  const { accounts, repo, cloud, files } = fixture()
+  await accounts.login(ALICE, picture(PNG))
+  const remove = cloud.deleteFile
+  const unavailable = async () => ({ fileList: [] })
+  cloud.deleteFile = unavailable
+  const second = await accounts.updateAvatar(ALICE, picture(JPEG))
+  let latest
+  cloud.deleteFile = async args => {
+    cloud.deleteFile = unavailable
+    latest = await accounts.updateAvatar(ALICE, picture(WEBP))
+    return remove(args)
+  }
+  now += 60000
+  await accounts.dispatchAvatarCleanup()
+  assert.deepEqual(await accounts.current(ALICE), latest)
+  assert.deepEqual([...files.keys()], [second.avatar_url, latest.avatar_url])
+  cloud.deleteFile = remove
+  now += 60000
+  await accounts.dispatchAvatarCleanup()
+  assert.deepEqual([...files.keys()], [latest.avatar_url])
+  assert.deepEqual(await repo.dueAvatarCleanups(Infinity, 10), [])
 })
 
 test('ambiguous commit reply cannot erase a committed avatar; a failed delete can be retried', async () => {

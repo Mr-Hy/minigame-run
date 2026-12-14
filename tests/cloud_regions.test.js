@@ -5,8 +5,9 @@ const { createRegions } = require('../cloudfunctions/running/regions')
 const grid = {
   toXY: (lat, lng) => [lng, lat],
   toGeo: (x, y) => ({ longitude: x, latitude: y }),
+  unwrapRoute: points => points,
   measureDistance: (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1]),
-  planarArea(shape) {
+  measureArea(shape) {
     return shape.reduce((total, ring, i) => {
       const twice = ring.slice(1).reduce((sum, [x, y], j) => sum + ring[j][0] * y - x * ring[j][1], 0)
       return total + Math.abs(twice) / 2 * (i ? -1 : 1)

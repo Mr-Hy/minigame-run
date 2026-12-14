@@ -115,8 +115,8 @@ function decodeCursor(cursor, range) {
   invalid('invalid_cursor', '跑步记录翻页参数无效')
 }
 
-function historyMetrics({ distance_m, duration_s, pace_s_per_km, best_split_s_per_km, valid_loop, pace_anomaly }) {
-  return { distance_m, duration_s, pace_s_per_km, best_split_s_per_km, valid_loop, pace_anomaly }
+function historyMetrics({ distance_m, duration_s, pace_s_per_km, best_split_s_per_km, valid_loop, pace_anomaly, land_pending }) {
+  return { distance_m, duration_s, pace_s_per_km, best_split_s_per_km, valid_loop, pace_anomaly, ...(land_pending && { land_pending }) }
 }
 
 async function runHistory(repo, unpack, player, window, bucket, cursor) {

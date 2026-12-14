@@ -2,8 +2,10 @@
 
 const { createHash, randomUUID } = require('node:crypto')
 const { imageSize } = require('image-size')
+const { MAP_KEY } = require('./transfer-records')
 
 const MAX_AVATAR_BYTES = 2 * 1024 * 1024
+const AVATAR_RETRY_MS = 60000
 const NICKNAME = /^[^\r\n\v\f\u0085\u2028\u2029]{1,32}$/u
 const PNG_SIGNATURE = Buffer.from('89504e470d0a1a0a', 'hex')
 const CRC_TABLE = Uint32Array.from({ length: 256 }, (_, byte) => {
@@ -17,7 +19,7 @@ function fail(status, code, message) {
 }
 
 function loginRequired() {
-  fail(401, 'login_required', '请先选择微信头像并登录')
+  fail(401, 'login_required', '请先使用微信登录')
 }
 
 function playerId(context) {
@@ -101,14 +103,46 @@ function publicProfile(player, account) {
 function createAccounts(repo, cloud) {
   function key(player) { return 'a' + player.slice(3, 34) }
 
+  // Accounts created before explicit sign-in used the avatar as the session flag.
+  function signedIn(account) { return account?.logged_in ?? !!account?.avatar_url }
+
+  async function newAccount(tx) {
+    const counter = await tx.get('runner-counter')
+    const number = (counter?.last || 0) + 1
+    await tx.set('runner-counter', { last: number })
+    return { runner_number: number, avatar_url: '', retired: [] }
+  }
+
+  async function signIn(context) {
+    const player = playerId(context)
+    return repo.transaction(async tx => {
+      const account = await tx.get(key(player)) || await newAccount(tx)
+      if (account.logged_in !== true) {
+        account.logged_in = true
+        await tx.set(key(player), account)
+      }
+      return publicProfile(player, account)
+    })
+  }
+
   async function current(context) {
     const player = playerId(context)
     const account = await repo.get(key(player))
-    if (!account || !account.avatar_url) loginRequired()
+    if (!signedIn(account)) loginRequired()
     return publicProfile(player, account)
   }
 
+  // Validate the caller against the same database read that selects the map.
+  // A missing session never starts the index walk.
+  async function currentMap(context) {
+    const id = key(playerId(context))
+    const docs = await repo.getDocuments([id, MAP_KEY])
+    if (!signedIn(docs.get(id))) loginRequired()
+    return docs.get(MAP_KEY) || null
+  }
+
   async function avatarDisplayUrl(fileID) {
+    if (!fileID) return ''
     try {
       const { fileList } = await cloud.getTempFileURL({ fileList: [{ fileID, maxAge: 600, urlType: 'COS_URL' }] })
       const file = fileList[0]
@@ -127,16 +161,43 @@ function createAccounts(repo, cloud) {
 
   // Old IDs are retired in the same transaction as the profile update. A retry
   // can complete an interrupted deletion without touching a newer upload.
-  async function removeRetired(player, ids) {
+  async function removeRetired(accountKey, ids) {
     if (!ids.length) return
     for (let start = 0; start < ids.length; start += 50) {
       await deleteFiles(ids.slice(start, start + 50))
     }
+    const deleted = new Set(ids)
     await repo.transaction(async tx => {
-      const account = await tx.get(key(player))
-      account.retired = account.retired.filter(id => !ids.includes(id))
-      await tx.set(key(player), account)
+      const account = await tx.get(accountKey)
+      if (account?.avatar_due_at == null) return
+      account.retired = account.retired.filter(id => !deleted.has(id))
+      if (!account.retired.length) delete account.avatar_due_at
+      await tx.set(accountKey, account)
     })
+  }
+
+  async function dispatchAvatarCleanup() {
+    const keys = await repo.dueAvatarCleanups(Date.now(), 5)
+    const counts = { completed: 0, retry: 0 }
+    await Promise.all(keys.map(async id => {
+      try {
+        const retired = await repo.transaction(async tx => {
+          const account = await tx.get(id)
+          const now = Date.now()
+          if (account?.avatar_due_at == null || account.avatar_due_at > now) return null
+          // Reserve the next retry before calling storage, including on timeout.
+          account.avatar_due_at = now + AVATAR_RETRY_MS
+          await tx.set(id, account)
+          return account.retired
+        })
+        if (!retired) return
+        await removeRetired(id, retired)
+        counts.completed++
+      } catch {
+        counts.retry++
+      }
+    }))
+    return counts
   }
 
   async function changeAvatar(context, encoded, operation) {
@@ -157,19 +218,17 @@ function createAccounts(repo, cloud) {
     try {
       changed = await repo.transaction(async tx => {
         let account = await tx.get(key(player))
-        if (operation !== 'login' && !account?.avatar_url) {
+        if (operation !== 'login' && !signedIn(account)) {
           // A logout retry may still have a previously retired file to delete.
-          if (operation === 'logout' && account?.retired.length) return account
+          if (operation === 'logout' && account?.retired?.length) return account
           loginRequired()
         }
-        if (!account) {
-          const counter = await tx.get('runner-counter')
-          const number = (counter?.last || 0) + 1
-          await tx.set('runner-counter', { last: number })
-          account = { runner_number: number, avatar_url: '', retired: [] }
-        }
-        if (account.avatar_url) account.retired.push(account.avatar_url)
+        if (!account) account = await newAccount(tx)
+        account.retired ||= []
+        if (account.avatar_url && account.avatar_url !== fileID) account.retired.push(account.avatar_url)
+        if (account.retired.length) account.avatar_due_at ??= Date.now() + AVATAR_RETRY_MS
         account.avatar_url = fileID
+        account.logged_in = operation !== 'logout'
         await tx.set(key(player), account)
         return account
       })
@@ -181,7 +240,12 @@ function createAccounts(repo, cloud) {
       }
       throw err
     }
-    await removeRetired(player, changed.retired)
+    try {
+      await removeRetired(key(player), changed.retired)
+    } catch (error) {
+      // The profile is already committed. Only logout promises immediate removal.
+      if (operation === 'logout') throw error
+    }
     return operation === 'logout' ? { logged_in: false } : publicProfile(player, changed)
   }
 
@@ -197,7 +261,7 @@ function createAccounts(repo, cloud) {
     const id = key(player)
     return repo.transaction(async tx => {
       const account = await tx.get(id)
-      if (!account?.avatar_url) loginRequired()
+      if (!signedIn(account)) loginRequired()
       const name = typeof body.nickname === 'string' ? body.nickname.trim() : ''
       if (!NICKNAME.test(name)) fail(400, 'invalid_nickname', '昵称须为 1 至 32 个字符，且不能换行')
       account.display_name = name
@@ -206,14 +270,20 @@ function createAccounts(repo, cloud) {
     })
   }
 
+  async function profileLookup(players) {
+    const profiles = await repo.getProfiles(players.map(key))
+    // A bounding box may hit a viewport inside a hole. Only a visible
+    // owner needs a profile, even when the read was started speculatively.
+    return player => ownerInfo(player, profiles.get(key(player)))
+  }
+
   return {
-    current, avatarDisplayUrl,
+    signIn, current, currentMap, avatarDisplayUrl, profileLookup, dispatchAvatarCleanup,
     async ownerProfile(player) {
       return ownerInfo(player, await repo.get(key(player)))
     },
     async publicProfiles(players) {
-      const profiles = await repo.getProfiles(players.map(key))
-      return players.map(player => ownerInfo(player, profiles.get(key(player))))
+      return players.map(await profileLookup(players))
     },
     updateNickname,
     login(context, body = {}) {

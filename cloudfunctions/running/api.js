@@ -1,4 +1,6 @@
+const { performance } = require('node:perf_hooks')
 const { playerId } = require('./accounts')
+const { receiptPage } = require('./run-page')
 const { catalog } = require('./regions')
 const { scorePeriods } = require('./score-totals')
 const provinceNames = new Map(catalog.map(({ code, name }) => [code, name]))
@@ -41,7 +43,10 @@ function batch(samples) {
   return samples.map(point)
 }
 
-async function mapData(bounds, grid, runs, accounts) {
+async function mapData(bounds, grid, runs, accounts, context) {
+  const start = performance.now()
+  const snapshot = await accounts.currentMap(context)
+  const timing = { session_ms: Math.round(performance.now() - start) }
   if (bounds === undefined) bounds = grid.defaultBounds()
   if (!bounds || !Number.isFinite(bounds.west) || !Number.isFinite(bounds.east) ||
       !Number.isFinite(bounds.south) || !Number.isFinite(bounds.north) ||
@@ -50,13 +55,15 @@ async function mapData(bounds, grid, runs, accounts) {
     fail('invalid_region', '请提供有效的 west、south、east、north 范围')
   }
   const { west, south, east, north } = bounds
-  const { territories } = await runs.territories(west, south, east, north)
-  const owners = new Map()
-  for (const { owner } of territories) {
-    if (!owners.has(owner)) owners.set(owner, accounts.ownerProfile(owner))
+  const { territories } = await runs.territories(west, south, east, north,
+    { snapshot, profileLookup: accounts.profileLookup, timing })
+  const result = { coordinate_system: 'gcj02', origin: grid.origin, bounds: { west, south, east, north }, territories }
+  const elapsed = Math.round(performance.now() - start)
+  if (elapsed >= 300 || territories.length >= 100) {
+    console.info('map_query', { ...timing, total_ms: elapsed, visible: territories.length,
+      response_bytes: Buffer.byteLength(JSON.stringify(result)) })
   }
-  const decorated = await Promise.all(territories.map(async t => ({ ...t, ...await owners.get(t.owner) })))
-  return { coordinate_system: 'gcj02', origin: grid.origin, bounds: { west, south, east, north }, territories: decorated }
+  return result
 }
 
 async function leaderboard(event, viewer, runs, accounts, now) {
@@ -66,7 +73,8 @@ async function leaderboard(event, viewer, runs, accounts, now) {
   if (!['day', 'week', 'month'].includes(period)) fail('invalid_period', '请选择日榜、周榜或月榜')
   if (region_code !== undefined) fail('invalid_region', '榜单不接受单个地区筛选')
   const periodKey = scorePeriods(now)[period]
-  const board = await runs.leaderboard(metric, scope, periodKey)
+  const self = scope === 'national' && event.include_self === true ? viewer : undefined
+  const board = await runs.leaderboard(metric, scope, periodKey, self)
   if (scope === 'province') {
     const entries = board.entries.map(({ rank, subject, value }) => ({
       rank, region_code: subject, display_name: provinceNames.get(subject), value
@@ -79,10 +87,7 @@ async function leaderboard(event, viewer, runs, accounts, now) {
     avatar_url: owners[i].owner_avatar_url, value
   }))
   const response = { ...board, period, entries }
-  if (event.include_self === true) {
-    const placement = await runs.personalRank(metric, viewer, board.entries, periodKey)
-    response.self = { player_id: viewer, ...placement }
-  }
+  if (board.self) response.self = { player_id: viewer, ...board.self }
   return response
 }
 
@@ -94,6 +99,8 @@ function createHandler(grid, runs, accounts, lossNotices, now = () => Date.now()
         fail('account_changed', '本次操作属于另一个微信账号，请重新登录', 409)
       }
       switch (action) {
+        case 'map': return await mapData(event.bounds, grid, runs, accounts, wxContext)
+        case 'signIn': return await accounts.signIn(wxContext)
         case 'login': return await accounts.login(wxContext, event)
         case 'logout': return await accounts.logout(wxContext)
         case 'updateAvatar': return await accounts.updateAvatar(wxContext, event)
@@ -102,7 +109,6 @@ function createHandler(grid, runs, accounts, lossNotices, now = () => Date.now()
       const account = await accounts.current(wxContext)
       const { player_id } = account
       switch (action) {
-        case 'map': return await mapData(event.bounds, grid, runs, accounts)
         case 'leaderboard': return await leaderboard(event, player_id, runs, accounts, now())
         case 'me': {
           const [land, running_summary, avatar_display_url] = await Promise.all([
@@ -138,14 +144,14 @@ function createHandler(grid, runs, accounts, lossNotices, now = () => Date.now()
           const id = event.run_id
           if (typeof id !== 'string' || !RUN_ID.test(id)) fail('invalid_run_id', '跑步编号须为 1 至 96 位字母、数字、下划线或短横线')
           if (action === 'shareStandings') return await runs.shareStandings(player_id, id)
-          if (action === 'getRun') return await runs.get(player_id, id, event.include_points !== false)
+          if (action === 'getRun') return await runs.get(player_id, id, event.include_points !== false, event.cursor)
           if (action === 'start') {
             const first = point(event.first_point)
             return await runs.start(player_id, id, first.timestamp, first)
           }
           if (action === 'append') return await runs.append(player_id, id, batch(event.points))
           const end = number(event.ended_at, 'ended_at', 0, MAX_TIME)
-          return await runs.finish(player_id, id, end, batch(event.points === undefined ? [] : event.points))
+          return receiptPage(await runs.finish(player_id, id, end, batch(event.points === undefined ? [] : event.points)))
         }
         default: fail('not_found', '未知的云函数操作', 404)
       }

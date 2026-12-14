@@ -37,6 +37,30 @@ function viewport(left, bottom, right, top) {
   return { west: sw.longitude, south: sw.latitude, east: ne.longitude, north: ne.latitude }
 }
 
+test('投影原点对侧的两个相邻定位点按最短经差计里程，不能使短跑达标', () => {
+  const points = [-58.5301, -58.5299].map((longitude, i) =>
+    ({ latitude: -34.61, longitude, timestamp: i * 20, accuracy: 2 }))
+  const { analysis } = analyzeRunTrack(grid, 0, 20, points)
+  approx(analysis.distance_m, 18.303538)
+  approx(analysis.closure_distance_m, 18.303538)
+  assert.deepEqual(analysis.reasons, ['distance_too_short'])
+  assert.deepEqual(analysis.kilometer_marks, [])
+  assert.equal(analysis.pace_anomaly, false)
+})
+
+test('跨投影边界的补线按最短方向闭合，正反向均不增加里程', () => {
+  const x = grid.lngScale * 180
+  const route = [[x + 10, 0], [x + 50, 0], [x + 50, 100], [x - 50, 100], [x - 50, 0], [x - 10, 0]]
+  for (const path of [route, route.slice().reverse()]) {
+    const points = samples(path)
+    const { analysis } = analyzeRunTrack(grid, points[0].timestamp, points.at(-1).timestamp, points)
+    approx(analysis.distance_m, 380)
+    approx(analysis.closure_distance_m, 20)
+    approx(analysis.area_m2, 10000)
+    approx(analyze(points).area_m2, 10000)
+  }
+})
+
 test('混合精度按完整边界确认，保留精确重走的小圈并排除浮点交点处的漂移窄条', () => {
   function finish(route) {
     const points = route.map(([x, y, accuracy], i) => ({ ...grid.toGeo(x, y), timestamp: 100 + i * 10, accuracy }))
@@ -106,6 +130,72 @@ test('两条实跑示例只争重叠斜面，同速守住，较快易主', () =>
     approx(next.outcomes.find(part => part.outcome === 'claimed').area_m2, 9193.114835)
     approx(next.lands.reduce((sum, land) => sum + land.area_m2, 0), 25545.614835)
   }
+})
+
+test('一圈同时夺下两块在边上相接的领地，空地和夺地合计覆盖整圈', () => {
+  function shape(vertices) {
+    const ring = vertices.map(([x, y]) => [x - 80000, y + 20000])
+    return [[...ring, ring[0]]]
+  }
+  const first = shape([[-10, 12], [1.36, 1.23], [4.8, -0.43]])
+  // The second parcel starts 5% along the edge from (1.36, 1.23) to (4.8, -0.43).
+  const second = shape([[1.532, 1.147], [3.7, -0.4], [24, -10]])
+  const loop = shape([[-15, -15], [30, -15], [30, 15], [-15, 15]])
+  const { lands, outcomes } = grid.settle([
+    { owner: 'a', pace_s_per_km: 400, shape: first },
+    { owner: 'b', pace_s_per_km: 401, shape: second }
+  ], 'c', 350, loop)
+  assert.equal(lands.length, 1)
+  assert.equal(lands[0].owner, 'c')
+  assert.equal(lands[0].shape.length, 1)
+  assert.deepEqual(lands[0].shape[0][0], lands[0].shape[0].at(-1))
+  approx(lands[0].area_m2, grid.measureArea(loop))
+  for (const [owner, parcel] of [['a', first], ['b', second]]) {
+    const captured = outcomes.filter(row => row.outcome === 'captured' && row.previous_owner === owner)
+    approx(captured.reduce((sum, row) => sum + row.area_m2, 0), grid.measureArea(parcel))
+  }
+  assert.ok(outcomes.some(row => row.outcome === 'claimed'))
+  approx(outcomes.reduce((sum, row) => sum + row.area_m2, 0), grid.measureArea(loop))
+})
+
+test('新圈穿过两块领地的斜边接缝时，守住和被夺都能完整结算', () => {
+  // The second parcel starts 30% along the first parcel's sloping edge.
+  const first = [[[33, 9], [150, 0], [110, 144], [33, 9]]]
+  const second = [[[56.1, 49.5], [110, 144], [0, 150], [56.1, 49.5]]]
+  const loop = [[[0, 0], [150, 0], [0, 150], [0, 0]]]
+  const previous = [first, second].map((shape, i) => ({
+    owner: 'owner' + i, pace_s_per_km: 300, shape, area_m2: grid.measureArea(shape)
+  }))
+  for (const [pace, outcome] of [[400, 'failed'], [200, 'captured']]) {
+    const { lands, outcomes } = grid.settle(previous, 'runner', pace, loop)
+    const total = rows => rows.reduce((sum, row) => sum + row.area_m2, 0)
+    approx(total(outcomes.filter(row => row.outcome === 'claimed')), 5446.8)
+    approx(total(outcomes.filter(row => row.outcome === outcome)), 5803.2)
+    approx(total(lands.filter(row => row.owner === 'runner')), pace === 200 ? 11250 : 5446.8)
+    approx(total(lands), total(previous) + 5446.8)
+    for (const { shape } of lands) {
+      for (const ring of shape) assert.deepEqual(ring[0], ring.at(-1))
+    }
+  }
+})
+
+test('长边界与小块相交只裁出局部，保留洞和多次进出同一侧的部分', () => {
+  function dense(ring) {
+    const points = []
+    for (let i = 1; i < ring.length; i++) {
+      const [x, y] = ring[i - 1], [u, v] = ring[i]
+      for (let j = 0; j < 16; j++) points.push([x + (u - x) * j / 16, y + (v - y) * j / 16])
+    }
+    return [...points, ring[0]]
+  }
+  const outer = dense([[0, 0], [200, 0], [200, 200], [110, 200], [110, 80], [90, 80],
+    [90, 200], [0, 200], [0, 0]])
+  const hole = dense([[50, 90], [50, 110], [60, 110], [60, 90], [50, 90]])
+  const strip = dense([[40, 85], [160, 85], [160, 115], [40, 115], [40, 85]])
+  const { outcomes } = grid.settle([{ owner: 'a', pace_s_per_km: 300, shape: [outer, hole] }], 'b', 400, [strip])
+  const failed = outcomes.filter(row => row.outcome === 'failed')
+  assert.deepEqual(failed.map(row => row.area_m2).sort((a, b) => a - b), [1300, 1500])
+  approx(outcomes.reduce((sum, row) => sum + row.area_m2, 0), 3600)
 })
 
 test('洞内视野只包含新领主；面积、地图无洞填色片和标注点一致', () => {

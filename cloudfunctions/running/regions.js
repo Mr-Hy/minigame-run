@@ -168,9 +168,9 @@ function createRegions(catalog, readProvince) {
       const merged = pieces.length === 1 ? pieces : clip.union(pieces)
       let clippedArea = 0
       for (const piece of merged) {
-        clippedArea += grid.planarArea(piece.map(ring => ring.map(([lng, lat]) => grid.toXY(lat, lng))))
+        clippedArea += grid.measureArea(piece.map(ring => grid.unwrapRoute(ring.map(([lng, lat]) => grid.toXY(lat, lng)))))
       }
-      const original = grid.planarArea(land.shape)
+      const original = grid.measureArea(land.shape)
       return original > 0 ? land.area_m2 * Math.min(1, clippedArea / original) : 0
     }
 
@@ -215,9 +215,9 @@ function createRegions(catalog, readProvince) {
       return Math.min(1, fraction)
     }
 
-    function trackDistance(grid, points) {
-      if (points.length < 2) return 0
-      let meters = 0, start = geo(grid, points[0])
+    function trackDistance(grid, points, meters = 0) {
+      if (points.length < 2) return meters
+      let start = geo(grid, points[0])
       for (let i = 1; i < points.length; i++) {
         const end = geo(grid, points[i])
         const fraction = segmentFraction(start, end)

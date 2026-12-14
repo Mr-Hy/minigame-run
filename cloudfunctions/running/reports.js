@@ -48,18 +48,22 @@ function buildLossReports(result, packedResult) {
   return [...byRecipient.values()]
 }
 
-async function publishLossReports(tx, reports, revision) {
+async function publishLossReports(tx, reports, revision, env, cutoff) {
   for (const { boundaries, ...report } of reports) {
     await tx.set(report.id, { report, loss_revision: revision, boundaries })
-    await queueLossNotice(tx, report)
+    await queueLossNotice(tx, report, env, cutoff)
   }
 }
 
-async function lossReports(repo, player, cursor) {
+async function lossReports(repo, player, cursor, pending, revision) {
   if (cursor != null && (!Number.isSafeInteger(cursor) || cursor < 1)) {
     throw Object.assign(new Error('战报翻页参数无效'), { status: 400, code: 'invalid_cursor' })
   }
   const rows = await repo.lossReportRows(player, cursor, PAGE_SIZE + 1)
+  if (pending && (cursor == null || revision < cursor)) {
+    const { boundaries, ...report } = pending
+    rows.unshift({ report, loss_revision: revision })
+  }
   const page = rows.slice(0, PAGE_SIZE)
   return {
     reports: page.map(({ report: { recipient, ...report } }) => report),
@@ -67,14 +71,14 @@ async function lossReports(repo, player, cursor) {
   }
 }
 
-async function lossReportBoundary(repo, unpack, player, id, index) {
+async function lossReportBoundary(repo, unpack, player, id, index, pending) {
   if (typeof id !== 'string' || !/^l[0-9a-f]{31}$/.test(id)) {
     throw Object.assign(new Error('战报编号无效'), { status: 400, code: 'invalid_report_id' })
   }
   if (!Number.isSafeInteger(index) || index < 0) {
     throw Object.assign(new Error('地块序号无效'), { status: 400, code: 'invalid_region_index' })
   }
-  const boundaries = await repo.reportBoundaryRef(player, id, index)
+  const boundaries = pending?.id === id ? pending.boundaries : await repo.reportBoundaryRef(player, id, index)
   if (!boundaries) throw Object.assign(new Error('找不到这份失地战报'), { status: 404, code: 'report_not_found' })
   if (boundaries.count == null) return { geometry: null }
   if (index >= boundaries.count) throw Object.assign(new Error('地块序号超出范围'), { status: 400, code: 'invalid_region_index' })

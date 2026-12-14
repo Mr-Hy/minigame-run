@@ -1,6 +1,6 @@
 'use strict'
 
-const { enclosedRegions, confirmedRegions } = require('./enclosed-regions')
+const { runRegions } = require('./enclosed-regions')
 const { trackChecksum } = require('./track-checksum')
 const EPSILON_M = 1e-6
 
@@ -84,27 +84,38 @@ function kilometerSplits(path, distance, start, end) {
     partial_km_duration_s: hasPartial ? Math.round(end - start) - previousSeconds : null }
 }
 
-function analyzeRunTrack(grid, start, end, points) {
+// Nothing that builds or validates polygons runs before the finish receipt is durable.
+function measureRunTrack(grid, start, end, points) {
   const fixes = grid.validFixes(start, end, points)
-  const { polygon, ...analysis } = grid.analyzeFixes(start, end, fixes)
+  const { polygon, ...analysis } = grid.analyzeFixes(start, end, fixes, false)
   const route = fixes.map(p => grid.toXY(p.latitude, p.longitude))
-  let regions = []
-  if (!analysis.reasons.includes('distance_too_short')) {
-    analysis.track_checksum = trackChecksum(fixes)
-    // Preserve the usual closing segment only when the finish is near the start.
-    // Longer open tracks may still contain one or more completed loops.
-    const closed = !analysis.reasons.includes('finish_too_far')
-    const candidates = polygon ? [polygon] : enclosedRegions(closed ? [...route, route[0]] : route)
-    regions = confirmedRegions(grid, candidates, route, fixes, closed)
-    analysis.area_m2 = regions.reduce((sum, region) => sum + grid.measureArea(region), 0)
-    analysis.valid_loop = regions.length > 0
-    analysis.reasons = regions.length ? [] : [candidates.length ? 'uncertain_boundary' : 'no_enclosed_area']
-    analysis.reason_messages = regions.length ? [] : [candidates.length ? '围出的区域太窄，定位精度不足以确认边界' : '轨迹没有围出面积']
-  }
+  if (!analysis.reasons.includes('distance_too_short')) analysis.track_checksum = trackChecksum(fixes)
   const path = analysis.distance_m < 1000 - EPSILON_M ? [] : timedPath(grid, fixes, route)
   return { analysis: { ...analysis, ...kilometerSplits(path, analysis.distance_m, start, end) },
-    regions, paths: route.length ? [route] : [],
+    fixes, paths: route.length ? [route] : [],
     fastest_1k: fastestEffort(path, 1000), fastest_5k: fastestEffort(path, 5000) }
 }
 
-module.exports = { analyzeRunTrack }
+function runLand(grid, { fixes, paths, analysis }, check) {
+  const route = grid.unwrapRoute(paths[0])
+  // A path that wound around the globe cannot be closed with a chord
+  // across the entire projection even if its endpoints are nearby.
+  const closed = !analysis.reasons.includes('finish_too_far') &&
+    Math.abs(route[0][0] - route[route.length - 1][0]) <= grid.xLimit
+  // Longer open tracks may still contain one or more completed loops.
+  const { regions, uncertain } = runRegions(grid, route, fixes, closed, check)
+  return { regions, area_m2: regions.reduce((sum, region) => sum + grid.measureArea(region), 0),
+    valid_loop: regions.length > 0,
+    reasons: regions.length ? [] : [uncertain ? 'uncertain_boundary' : 'no_enclosed_area'],
+    reason_messages: regions.length ? [] : [uncertain ? '围出的区域太窄，定位精度不足以确认边界' : '轨迹没有围出面积'] }
+}
+
+function analyzeRunTrack(grid, start, end, points) {
+  const track = measureRunTrack(grid, start, end, points)
+  const { fixes, ...metrics } = track
+  if (track.analysis.reasons.includes('distance_too_short')) return { ...metrics, regions: [] }
+  const { regions, ...land } = runLand(grid, track)
+  return { ...metrics, regions, analysis: { ...metrics.analysis, ...land } }
+}
+
+module.exports = { analyzeRunTrack, measureRunTrack, runLand }

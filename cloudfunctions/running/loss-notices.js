@@ -1,6 +1,7 @@
 'use strict'
 
 const { createHash } = require('node:crypto')
+const { pendingLoss } = require('./transfer-records')
 
 const BATTLE_RESULT_TEMPLATE = 'hyieEy8910ml7wX5E1z3a5WOj4WFYZqGv2tpQ3P0wEI'
 const RETRY_DELAYS = [60000, 300000, 900000, 3600000]
@@ -11,7 +12,7 @@ function key(prefix, ...parts) {
 }
 
 function noticeData(report) {
-  const time = new Date((report.ended_at + 8 * 3600) * 1000).toISOString().slice(0, 16).replace('T', ' ')
+  const time = new Date((report.settled_at + 8 * 3600) * 1000).toISOString().slice(0, 16).replace('T', ' ')
   const meters = report.area_m2
   const area = meters >= 100000000 ? Math.round(meters / 1000000) / 100 + '亿' : Math.round(meters)
   return {
@@ -22,20 +23,34 @@ function noticeData(report) {
   }
 }
 
-async function queueLossNotice(tx, report) {
-  if (process.env.LOSS_NOTICE_TEMPLATE_ID === '') return
-  const subscriptionKey = key('s', report.recipient)
-  const grant = await tx.get(subscriptionKey)
-  if (!grant?.template_id) return
+function noticeTemplate(env) {
+  return env.LOSS_NOTICE_TEMPLATE_ID ?? BATTLE_RESULT_TEMPLATE
+}
+
+function coversLoss(grant, report, cutoff) {
+  if (cutoff != null && grant.granted_at > cutoff) return false
+  return grant.after_report !== report.id
+}
+
+async function enqueueOnce(tx, report, grant) {
   const id = key('n', report.id)
-  if (await tx.get(id)) return
+  if (await tx.get(id)) return false
 
   await tx.set(id, {
     state: 'pending', notice_due_at: Date.now(), attempts: 0, appid: grant.appid,
     message: { touser: grant.openid, templateId: grant.template_id, page: 'pages/reports/index',
       miniprogramState: grant.state, data: noticeData(report) }
   })
-  await tx.set(subscriptionKey, { subscribed: false })
+  return true
+}
+
+async function queueLossNotice(tx, report, env = process.env, cutoff) {
+  const configuredId = noticeTemplate(env)
+  if (!configuredId) return
+  const subscriptionKey = key('s', report.recipient)
+  const grant = await tx.get(subscriptionKey)
+  if (grant?.template_id !== configuredId || !coversLoss(grant, report, cutoff)) return
+  if (await enqueueOnce(tx, report, grant)) await tx.set(subscriptionKey, { subscribed: false })
 }
 
 function deliveryResult(response, threw) {
@@ -52,18 +67,23 @@ function deliveryResult(response, threw) {
 }
 
 function createLossNotices(repo, cloud, options = {}) {
-  const configuredId = (options.env || process.env).LOSS_NOTICE_TEMPLATE_ID ?? BATTLE_RESULT_TEMPLATE
+  const env = options.env ?? process.env
   const now = options.now || Date.now
 
-  function settingsFor(grant) {
-    return { template_id: configuredId, subscribed: Boolean(configuredId && grant?.template_id === configuredId) }
+  function settingsFor(grant, pending) {
+    const configuredId = noticeTemplate(env)
+    const reserved = pending && grant?.template_id && coversLoss(grant, pending.report, pending.at)
+    return { template_id: configuredId, subscribed: Boolean(configuredId && grant?.template_id === configuredId && !reserved) }
   }
 
   async function settings(player) {
-    return settingsFor(configuredId && await repo.get(key('s', player)))
+    if (!noticeTemplate(env)) return settingsFor(null)
+    const pending = await pendingLoss(repo, player)
+    return settingsFor(await repo.get(key('s', player)), pending)
   }
 
   async function subscribe(player, wxContext, templateId, grantId, envVersion) {
+    const configuredId = noticeTemplate(env)
     if (!configuredId || templateId !== configuredId) {
       throw Object.assign(new Error('微信提醒模板已变更或暂未启用，请刷新战报'), { status: 409, code: 'notice_unavailable' })
     }
@@ -73,10 +93,16 @@ function createLossNotices(repo, cloud, options = {}) {
     const id = key('s', player)
     const receipt = key('g', player, templateId, grantId)
     return repo.transaction(async tx => {
+      const pending = await pendingLoss(tx, player)
       const previous = await tx.get(id)
-      if (await tx.get(receipt)) return settingsFor(previous)
+      if (await tx.get(receipt)) return settingsFor(previous, pending)
+      if (pending && previous?.template_id === configuredId && coversLoss(previous, pending.report, pending.at)) {
+        await enqueueOnce(tx, pending.report, previous)
+      }
       const state = envVersion === 'develop' ? 'developer' : envVersion === 'trial' ? 'trial' : 'formal'
-      const grant = { openid: wxContext.OPENID, appid: wxContext.APPID, template_id: templateId, state }
+      const grant = { openid: wxContext.OPENID, appid: wxContext.APPID, template_id: templateId, state, granted_at: now() }
+      // A grant may be registered in the same millisecond as a published loss.
+      if (pending) grant.after_report = pending.report.id
       await tx.set(receipt, { accepted: true })
       await tx.set(id, grant)
       return settingsFor(grant)
@@ -90,6 +116,10 @@ function createLossNotices(repo, cloud, options = {}) {
       if (record.state === 'sending') {
         // A worker disappeared while calling WeChat or recording its reply.
         await tx.set(id, { state: 'unknown', attempts: record.attempts })
+        return null
+      }
+      if (record.message.templateId !== noticeTemplate(env)) {
+        await tx.set(id, { state: 'cancelled', attempts: record.attempts })
         return null
       }
       const claim = { ...record, state: 'sending', notice_due_at: now() + SEND_TIMEOUT, attempts: record.attempts + 1 }
@@ -116,7 +146,7 @@ function createLossNotices(repo, cloud, options = {}) {
   }
 
   async function dispatch() {
-    if (!configuredId) return {}
+    if (!noticeTemplate(env)) return {}
     const ids = await repo.dueLossNotices(now(), 20)
     const counts = {}
     let failure

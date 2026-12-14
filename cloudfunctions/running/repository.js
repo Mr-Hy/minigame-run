@@ -1,11 +1,20 @@
-const { AREA_UNITS, DISTANCE_UNITS, periodBoard, scoreKey } = require('./score-totals')
+const { AREA_UNITS, DISTANCE_UNITS, NATIONAL_LIMIT, periodBoard, scoreKey } = require('./score-totals')
 const COLLECTION = 'running_state'
 const SCORES = 'running_scores'
-const NATIONAL_LIMIT = 500
 const PROFILE_BATCH_SIZE = 100
+const CONFLICT_BACKOFF_MS = [10, 20]
 const METRICS = {
   area: { property: 'area_units', reachedAt: 'area_reached_at', scale: AREA_UNITS },
   distance: { property: 'distance_units', reachedAt: 'distance_reached_at', scale: DISTANCE_UNITS }
+}
+
+function transactionConflict(error) {
+  if (error?.code === 'DATABASE_TRANSACTION_CONFLICT') return true
+  // wx-server-sdk 4.0.2 drops the conflict code when a document operation fails.
+  // A generic system error or an unknown commit result is unsafe to replay.
+  const message = error?.errMsg || error?.message || ''
+  return error?.errCode === -501001 && /^document\.(get|set|update|remove):fail\b/.test(message) &&
+    /\bdatabase[ _]transaction[ _]conflict\b/i.test(message)
 }
 
 function documents(database, command) {
@@ -17,6 +26,9 @@ function documents(database, command) {
     },
     async set(key, value) {
       await collection.doc(key).set({ data: { value } })
+    },
+    async remove(key) {
+      await collection.doc(key).remove()
     },
     async getScore(key) {
       const { data } = await database.collection(SCORES).doc(key).get()
@@ -50,12 +62,20 @@ function createRepository(db) {
   const records = documents(db, db.command)
   const scores = db.collection(SCORES)
 
+  async function dueKeys(field, now, limit) {
+    const { data } = await db.collection(COLLECTION).where({ [field]: db.command.lte(now) })
+      .orderBy(field, 'asc').limit(limit).field({ _id: true }).get()
+    return data.map(row => row._id)
+  }
+
   return {
     ...records,
-    async getMapView(key) {
+    async getMapView(key, includeHead = false) {
       const { data } = await db.collection(COLLECTION).doc(key).field({
         'value.origin': true, 'value.revision': true, 'value.next_id': true,
-        'value.viewRoot': true, 'value.viewRevision': true, 'value.settlementRevision': true
+        'value.viewRoot': true, 'value.viewRevision': true, 'value.settlementRevision': true,
+        'value.transfer': true, 'value.last_transfer': true,
+        ...(includeHead && { 'value.viewHead': true })
       }).get()
       return data ? data.value : null
     },
@@ -74,7 +94,8 @@ function createRepository(db) {
     async getRunShareSummary(key) {
       const { data } = await db.collection(COLLECTION).doc(key).field({
         'value.player_id': true, 'value.started_at': true, 'value.ended_at': true, 'value.discarded_at': true,
-        'value.province_distances': true, 'value.city_distances': true, 'value.province_area_units': true
+        'value.province_distances': true, 'value.city_distances': true, 'value.province_area_units': true,
+        'value.province_progress.offset': true, 'value.result.value.land_pending': true
       }).get()
       return data ? data.value : null
     },
@@ -111,7 +132,7 @@ function createRepository(db) {
         .field({ 'value.run_id': true, 'value.ended_at': true, 'value.result.blocks': true,
           'value.result.value.distance_m': true, 'value.result.value.duration_s': true,
           'value.result.value.pace_s_per_km': true, 'value.result.value.best_split_s_per_km': true,
-          'value.result.value.valid_loop': true, 'value.result.value.pace_anomaly': true }).get()
+          'value.result.value.land_pending': true, 'value.result.value.valid_loop': true, 'value.result.value.pace_anomaly': true }).get()
       return data.map(doc => doc.value)
     },
     async lossReportRows(player, before, limit) {
@@ -126,11 +147,9 @@ function createRepository(db) {
         .field({ 'value.report.id': true, 'value.boundaries.count': true, ['value.boundaries.r' + index]: true }).get()
       return data.length ? (data[0].value.boundaries || {}) : null
     },
-    async dueLossNotices(now, limit) {
-      const { data } = await db.collection(COLLECTION).where({ 'value.notice_due_at': db.command.lte(now) })
-        .orderBy('value.notice_due_at', 'asc').limit(limit).field({ _id: true }).get()
-      return data.map(row => row._id)
-    },
+    dueLossNotices: (now, limit) => dueKeys('value.notice_due_at', now, limit),
+    dueLandSettlements: (now, limit) => dueKeys('value.land_due_at', now, limit),
+    dueAvatarCleanups: (now, limit) => dueKeys('value.avatar_due_at', now, limit),
     async getProfiles(keys) {
       const batches = []
       for (let i = 0; i < keys.length; i += PROFILE_BATCH_SIZE) {
@@ -143,29 +162,50 @@ function createRepository(db) {
       return new Map(results.flatMap(({ data }) => data.map(row => [row._id, row.value])))
     },
 
-    async scoreBoard(metric, scope, periodKey) {
+    async scoreBoard(metric, scope, periodKey, pending, viewer) {
       const { property, reachedAt, scale } = METRICS[metric]
       const national = scope === 'national'
-      let query = scores.aggregate().match({ board: periodBoard(scope, periodKey), [property]: db.command.gt(0) })
+      const board = periodBoard(scope, periodKey)
+      const $ = db.command.aggregate
+      let query = scores.aggregate().match({ board, [property]: db.command.gt(0) })
         .sort({ [property]: -1, [reachedAt]: 1, subject: 1 })
-      if (national) query = query.limit(NATIONAL_LIMIT)
-      // Assign positions from the same ordered read that determines the cutoff.
-      const { list } = await query.group({
-        _id: null, entries: db.command.aggregate.push({ subject: '$subject', units: '$' + property })
-      }).end()
-      const rows = list[0]?.entries || []
+      // Each pending debit can displace at most one runner at the cutoff.
+      const limit = NATIONAL_LIMIT + (pending?.losses.size || 0)
+      if (national) query = query.limit(limit)
+      const fields = { subject: '$subject', units: '$' + property }
+      if (pending) fields.reached = '$' + reachedAt
+      query = query.group({ _id: null, entries: $.push(fields) })
+      // Join at most one score by primary key after applying the indexed limit.
+      // A short list or an existing candidate already determines the viewer's score.
+      if (national && viewer) {
+        const known = $.or([$.lt([$.size('$entries'), limit]), $.in([viewer, '$entries.subject'])])
+        query = query.addFields({ viewerKey: $.cond([known, null, scoreKey(board, viewer)]) })
+          .lookup({ from: SCORES, localField: 'viewerKey', foreignField: '_id', as: 'outside' })
+      }
+      const { list } = await query.end()
+      let rows = list[0]?.entries || []
+      // Keep the candidate even if its pending debit moves it below the cutoff.
+      const own = viewer && rows.find(row => row.subject === viewer)
+      if (pending) {
+        for (const row of rows) {
+          const loss = pending.losses.get(row.subject)
+          if (!loss) continue
+          row.units += loss
+          row.reached = pending.at
+        }
+        rows = rows.filter(row => row.units > 0).sort((a, b) =>
+          b.units - a.units || a.reached - b.reached || (a.subject < b.subject ? -1 : 1)).slice(0, NATIONAL_LIMIT)
+      }
       const entries = rows.map(({ subject, units }, i) => ({ rank: i + 1, subject, value: units / scale }))
-      return national ? { metric, rank_limit: NATIONAL_LIMIT, entries } : { metric, entries }
-    },
-
-    async personalRank(metric, player, entries, periodKey) {
-      const own = entries.find(entry => entry.subject === player)
-      if (own) return { rank: own.rank, value: own.value }
-      if (entries.length < NATIONAL_LIMIT) return { rank: null, value: 0 }
-      const { property, scale } = METRICS[metric]
-      const row = await records.getScore(scoreKey(periodBoard('national', periodKey), player))
-      if (!row || !(row[property] > 0)) return { rank: null, value: 0 }
-      return { rank: null, value: row[property] / scale, outside_limit: true }
+      if (!national) return { metric, entries }
+      const result = { metric, rank_limit: NATIONAL_LIMIT, entries }
+      if (viewer) {
+        const rank = own ? rows.indexOf(own) + 1 : 0
+        const units = own ? own.units : (list[0]?.outside?.[0]?.[property] || 0) + (pending?.losses.get(viewer) || 0)
+        result.self = { rank: rank || null, value: Math.max(0, units) / scale }
+        if (!rank && units > 0) result.self.outside_limit = true
+      }
+      return result
     },
 
     async *finishedRuns(withTrack = false) {
@@ -195,8 +235,18 @@ function createRepository(db) {
         after = data[data.length - 1]._id
       }
     },
-    transaction(work) {
-      return db.runTransaction(tx => work(documents(tx, db.command)))
+    async transaction(work) {
+      for (let attempt = 0; ; attempt++) {
+        try {
+          // One retry budget for both raw and wrapped conflicts. A revision miss
+          // returns false and must go back to the caller to recompute the result.
+          return await db.runTransaction(tx => work(documents(tx, db.command)), 0)
+        } catch (error) {
+          if (attempt >= CONFLICT_BACKOFF_MS.length || !transactionConflict(error)) throw error
+          const delay = CONFLICT_BACKOFF_MS[attempt]
+          await new Promise(resolve => setTimeout(resolve, delay + Math.random() * delay))
+        }
+      }
     }
   }
 }

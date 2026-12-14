@@ -17,14 +17,19 @@ function repository() {
   return {
     get, getRunResult: get, getRunShareSummary: get, set, docs, scores,
     getScore: async id => structuredClone(scores.get(id) ?? null),
-    async getMapView(key) {
+    async getMapView(key, includeHead = false) {
       const map = docs.get(key)
       if (!map) return null
-      const { origin, revision, next_id, viewRoot, viewRevision, settlementRevision } = map
-      return structuredClone({ origin, revision, next_id, viewRoot, viewRevision, settlementRevision })
+      const { origin, revision, next_id, viewRoot, viewRevision, settlementRevision, transfer, last_transfer } = map
+      return structuredClone({ origin, revision, next_id, viewRoot, viewRevision, settlementRevision, transfer, last_transfer,
+        ...(includeHead && { viewHead: map.viewHead }) })
     },
     async getDocuments(keys) {
       return new Map(keys.filter(key => docs.has(key)).map(key => [key, structuredClone(docs.get(key))]))
+    },
+    async dueLandSettlements(now, limit) {
+      return [...docs].filter(([, row]) => row.land_due_at <= now)
+        .sort(([, a], [, b]) => a.land_due_at - b.land_due_at).slice(0, limit).map(([key]) => key)
     },
     async lossReportRows(player, before, limit) {
       return [...docs.values()].filter(row => row.report?.recipient === player && (before == null || row.loss_revision < before))
@@ -61,9 +66,13 @@ function repository() {
               area_reached_at: delta.area_units ? reachedAt : old?.area_reached_at ?? null,
               distance_reached_at: delta.distance_units ? reachedAt : old?.distance_reached_at ?? null })
           },
-          get, set: async (id, data) => { writes.set(id, structuredClone(data)) }
+          get, set: async (id, data) => { writes.set(id, structuredClone(data)) },
+          remove: async id => { writes.set(id, undefined) }
         })
-        for (const [id, data] of writes) docs.set(id, data)
+        for (const [id, data] of writes) {
+          if (data === undefined) docs.delete(id)
+          else docs.set(id, data)
+        }
         for (const [id, data] of scoreWrites) scores.set(id, data)
         return result
       })
@@ -320,11 +329,10 @@ test('完赛时并发补点按最新轨迹重算，重复完赛复用首次结�
   const analyzed = t.mock.method(model, 'analyzeFixes')
   await runs.start('A', 'append-during-finish', 1000, loop[0])
   const extra = fix(1075, 50, 200)
-  const readMap = repo.getMapView.bind(repo)
-  t.mock.method(repo, 'getMapView', async key => {
-    const map = await readMap(key)
+  const transact = repo.transaction.bind(repo)
+  t.mock.method(repo, 'transaction', async work => {
     await runs.append('A', 'append-during-finish', [extra])
-    return map
+    return transact(work)
   }, { times: 1 })
   const result = await runs.finish('A', 'append-during-finish', 1120, loop)
   assert.equal(result.area_m2, 15000)
@@ -523,6 +531,76 @@ test('有效大圈与已有地块重叠的 1 米窄条仍可按配速夺得', as
   assert.equal((await runs.playerSummary('B')).area_m2, 10000)
 })
 
+async function finishRoute(runs, player, id, route, seconds) {
+  const points = route.map(([x, y], i) => fix(1000 + seconds * i / (route.length - 1), x, y))
+  await runs.start(player, id, 1000, points[0])
+  return runs.finish(player, id, 1000 + seconds, points.slice(1))
+}
+
+test('斜边被切分后重跑原圈，后台一次补算夺回交集，不重复新占', async t => {
+  let now = 1700000000000
+  t.mock.method(Date, 'now', () => now)
+  const repo = repository(), runs = createRuns(repo, grid)
+  const original = [[139, 0], [0, 93], [-176, 0], [0, -162], [139, 0]]
+  const crossing = [[99, 0], [-59, 101], [-88, -153], [99, 0]]
+  const first = await finishRoute(runs, 'A', 'first', original, 320)
+  const second = await finishRoute(runs, 'B', 'crossing', crossing, 240)
+  const lost = second.outcomes.find(part => part.outcome === 'captured').area_m2
+  const coverage = await runs.leaderboard('area', 'province')
+  const deferred = createRuns(repo, grid, { inlineLandMs: 0 })
+  assert.equal((await finishRoute(deferred, 'A', 'retake', original, 200)).land_pending, true)
+  now += 60000
+  assert.deepEqual(await runs.dispatchLandSettlements(), { completed: 1, retry: 0 })
+  const { result } = await runs.get('A', 'retake')
+  assert.equal(result.land_pending, undefined)
+  assert.ok(result.outcomes.every(part => part.outcome === 'captured' || part.outcome === 'defended'))
+  const { reports } = await runs.lossReports('B')
+  assert.equal(reports.length, 1)
+  assert.ok(Math.abs(reports[0].area_m2 - lost) < 1e-8)
+  const { territories } = await runs.territories(-180, -90, 180, 90)
+  assert.deepEqual(territories.find(land => land.owner === 'A').geometry, first.outcomes[0].geometry)
+  assert.ok(Math.abs((await runs.playerSummary('A')).area_m2 - first.area_m2) < 1e-8)
+  assert.ok(Math.abs((await runs.playerSummary('B')).area_m2 - (second.area_m2 - lost)) < 1e-8)
+  assert.deepEqual(await runs.leaderboard('area', 'province'), coverage)
+})
+
+test('斜边只与邻地相接，重跑原圈只守地，不解锁夺地成就或生成战报', async () => {
+  const runs = createRuns(repository(), grid)
+  const triangle = [[0, 0], [150, 27], [130, 180], [0, 0]]
+  await finishRoute(runs, 'A', 'triangle', triangle, 210)
+  await finishRoute(runs, 'B', 'neighbor', [[22, -100], [122, -100], [122, 200], [22, 200], [22, -100]], 360)
+  const before = await runs.playerSummary('B')
+  const result = await finishRoute(runs, 'A', 'defend', triangle, 180)
+  assert.deepEqual(result.outcomes.map(part => part.outcome), ['defended'])
+  assert.equal((await runs.achievements('A')).milestones.capture_runs.value, 0)
+  assert.deepEqual((await runs.lossReports('B')).reports, [])
+  assert.deepEqual(await runs.playerSummary('B'), before)
+})
+
+test('两个大圈在角上真实重叠一平方微米，仍计一次夺地并生成战报', async () => {
+  const runs = createRuns(repository(), grid)
+  await finishRoute(runs, 'A', 'original', square, 120)
+  const shifted = square.map(([x, y]) => [x + 99.999999, y + 99.999999])
+  const result = await finishRoute(runs, 'B', 'challenge', shifted, 80)
+  const captured = result.outcomes.find(part => part.outcome === 'captured')
+  assert.ok(Math.abs(captured.area_m2 - 1e-12) < 1e-18)
+  assert.equal((await runs.achievements('B')).milestones.capture_runs.value, 1)
+  assert.equal((await runs.lossReports('A')).reports[0].area_m2, captured.area_m2)
+})
+
+test('远离原点的两条斜边非常接近但不共线，仍能夺得实际交集', async () => {
+  const runs = createRuns(repository(), grid)
+  const point = (x, y) => [1000000 + x, 1000000 + y]
+  const original = [point(0, 0), point(100, 0), point(100, 100.000001), point(0, 0)]
+  // At x = 0.2 the original edge is 2 nanometres above the challenger.
+  const challenge = [point(0, 0), point(0.2, 0.2), point(100, 165), point(-100, 100), point(0, 0)]
+  await finishRoute(runs, 'A', 'original', original, 120)
+  const result = await finishRoute(runs, 'B', 'challenge', challenge, 160)
+  const captured = result.outcomes.find(part => part.outcome === 'captured')
+  assert.ok(captured.area_m2 > 0 && captured.area_m2 < 1e-9)
+  assert.equal((await runs.lossReports('A')).reports.length, 1)
+})
+
 test('开放路线按所有实际围住的区域结算，进出闭环的路段只计里程', async t => {
   // 先走完底线，再用折线在底线上下穿行。交点均在采样点之间。
   const triangles = [[200, 0], [0, 0], [20, 20], [60, -20], [100, 20], [140, -20], [180, 20], [220, 60]]
@@ -640,15 +718,16 @@ test('long GPS uploads remain readable from another instance and partial writes 
   const runs = createRuns(repo, grid)
   await runs.start('A', 'long', 0, fix(0))
   const batch = Array.from({length: 4000}, (_, i) => fix(i + 1, i, 1))
-  const set = repo.set
+  const transact = repo.transaction
   let writes = 0
-  repo.set = async (id, data) => {
+  repo.transaction = work => transact(tx => work({ ...tx, set: async (id, data) => {
     if (++writes === 2) throw new Error('interrupted upload')
-    await set(id, data)
-  }
+    await tx.set(id, data)
+  } }))
   await assert.rejects(runs.append('A', 'long', batch), /interrupted upload/)
   assert.deepEqual((await runs.get('A', 'long')).points, [fix(0)])
-  repo.set = set
+  assert.equal([...repo.docs.keys()].filter(id => id.startsWith('q')).length, 0)
+  repo.transaction = transact
   const fresh = createRuns(repo, grid)
   assert.equal((await fresh.append('A', 'long', batch)).point_count, batch.length + 1)
   assert.deepEqual((await runs.get('A', 'long')).points, [fix(0), ...batch])
@@ -671,18 +750,21 @@ test('全国个人和全省集体成绩区分多人、两市、领地转移和�
     return runs.finish(player, id, 1000 + 4*interval, fixes)
   }
   const h = await visit('A', 'hangzhou', 30.25, 120.15, 25)
-  const firstTime = serverTime
+  const firstTime = repo.scores.get(scoreKey('national', 'A')).distance_reached_at
+  assert.ok(firstTime < serverTime)
   const n = await visit('B', 'ningbo', 29.87, 121.55, 25)
   const secondTime = serverTime
   const captured = await visit('B', 'capture', 30.25, 120.15, 20)
   const captureTime = serverTime
+  const captureDistance = repo.scores.get(scoreKey('national', 'B')).distance_reached_at
+  assert.ok(secondTime < captureDistance && captureDistance < captureTime)
   assert.equal(captured.outcomes[0].outcome, 'captured')
   await runs.finish('B', 'capture', captured.ended_at)
   for (const period of [undefined, ...Object.values(scorePeriods(captured.ended_at))]) {
     const subjects = [
       ['national', 'A', captureTime, firstTime],
-      ['national', 'B', captureTime, captureTime],
-      ['province', '330000', secondTime, captureTime]
+      ['national', 'B', captureTime, captureDistance],
+      ['province', '330000', secondTime, captureDistance]
     ]
     for (const [scope, subject, areaTime, distanceTime] of subjects) {
       const row = repo.scores.get(scoreKey(periodBoard(scope, period), subject))
@@ -948,4 +1030,181 @@ test('分清新占、夺地和守地，多人失地只算一次成功夺地，�
   await rectangle('A', 'take-land', 500, 100, 25)
   assert.equal((await runs.playerSummary('C')).area_m2, 25000)
   assert.deepEqual(await runs.achievements('C'), after)
+})
+
+test('圈地抛错先给完赛回执，跨实例补算夺地、战报和成绩恰好一次', async t => {
+  let now = 1700000000123
+  t.mock.method(Date, 'now', () => now)
+  const repo = repository(), model = new Grid(), runs = createRuns(repo, model)
+  await runs.start('A', 'original', 1000, loop[0])
+  await runs.finish('A', 'original', 1120, loop)
+  const path = loop.map((point, i) => ({ ...point, timestamp: 1000 + 20 * i }))
+  await runs.start('B', 'recover', 1000, path[0])
+  const warn = t.mock.method(console, 'warn', () => {})
+  t.mock.method(model, 'settle', () => { throw Error('private coordinates') }, { times: 1 })
+  const first = await runs.finish('B', 'recover', 1080, path)
+  assert.equal(first.land_pending, true)
+  assert.deepEqual(first.reasons, ['land_pending'])
+  assert.equal(first.distance_m, 400)
+  assert.equal(first.ended_at, 1080)
+  assert.deepEqual(first.outcomes, [])
+  assert.equal(warn.mock.callCount(), 1)
+  assert.doesNotMatch(JSON.stringify(warn.mock.calls[0].arguments), /private coordinates/)
+  const worker = createRuns(repo, new Grid())
+  const saved = await worker.get('B', 'recover')
+  assert.equal(saved.status, 'finished')
+  assert.deepEqual(saved.points, path)
+  assert.deepEqual(saved.result, first)
+  assert.deepEqual(await worker.finish('B', 'recover', 1120, loop), first)
+  assert.equal((await worker.playerSummary('A')).area_m2, 10000)
+  assert.equal((await worker.lossReports('A')).reports.length, 0)
+  assert.equal((await worker.achievements('B')).milestones.total_distance.value, 400)
+  assert.deepEqual(await worker.dispatchLandSettlements(), { completed: 0, retry: 0 })
+
+  now += 60000
+  const claims = await Promise.all([worker.dispatchLandSettlements(), runs.dispatchLandSettlements()])
+  assert.equal(claims[0].completed + claims[1].completed, 1)
+  const final = await worker.finish('B', 'recover', 1200)
+  assert.equal(final.land_pending, undefined)
+  assert.equal(final.valid_loop, true)
+  assert.equal(final.ended_at, 1080)
+  assert.equal(final.track_checksum, first.track_checksum)
+  assert.deepEqual(final.outcomes.map(row => row.outcome), ['captured'])
+  assert.deepEqual(final.achievement_updates.records.slice(0, first.achievement_updates.records.length),
+    first.achievement_updates.records)
+  assert.ok(final.achievement_updates.records.some(row => row.key === 'largest_capture'))
+  assert.equal((await worker.playerSummary('A')).area_m2, 0)
+  assert.equal((await worker.playerSummary('B')).area_m2, 10000)
+  const { reports } = await worker.lossReports('A')
+  assert.equal(reports.length, 1)
+  assert.equal(reports[0].ended_at, first.ended_at)
+  assert.equal(reports[0].settled_at, now / 1000)
+  assert.equal((await worker.achievements('B')).milestones.capture_runs.value, 1)
+  assert.equal((await worker.achievements('B')).milestones.total_distance.value, 400)
+  for (const period of [undefined, ...Object.values(scorePeriods(1080))]) {
+    const row = repo.scores.get(scoreKey(periodBoard('national', period), 'B'))
+    assert.equal(row.distance_units, 400 * DISTANCE_UNITS)
+    assert.equal(row.area_units, 10000 * AREA_UNITS)
+    const province = repo.scores.get(scoreKey(periodBoard('province', period), '310000'))
+    assert.equal(province.distance_units, 800 * DISTANCE_UNITS)
+    assert.equal(province.area_units, 10000 * AREA_UNITS)
+  }
+  now += 3600000
+  assert.deepEqual(await worker.dispatchLandSettlements(), { completed: 0, retry: 0 })
+  assert.deepEqual((await runs.get('B', 'recover')).result, final)
+  assert.deepEqual((await runs.lossReports('A')).reports, reports)
+})
+
+test('地图读取不返回也能完赛，过期请求恢复后不能覆盖补算结果', async t => {
+  let now = 100000, unblock
+  t.mock.method(Date, 'now', () => now)
+  const repo = repository(), model = new Grid(), runs = createRuns(repo, model, { inlineLandMs: 50 })
+  const settle = t.mock.method(model, 'settle')
+  await runs.start('A', 'slow', 1000, loop[0])
+  const snapshot = await repo.getMapView('park-map')
+  t.mock.method(repo, 'getMapView', () => new Promise(resolve => { unblock = resolve }), { times: 1 })
+  const receipt = await runs.finish('A', 'slow', 1120, loop)
+  assert.equal(receipt.land_pending, true)
+  assert.equal(receipt.distance_m, 400)
+  assert.equal(typeof unblock, 'function')
+  now += 60000
+  assert.deepEqual(await runs.dispatchLandSettlements(), { completed: 1, retry: 0 })
+  unblock(snapshot)
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(settle.mock.callCount(), 1)
+  assert.equal((await repo.get('park-map')).revision, 1)
+  assert.equal((await runs.get('A', 'slow')).result.area_m2, 10000)
+})
+
+test('耗时过长的后台任务可由其他实例接手，旧实例不能重复入账', async t => {
+  let now = 100000, resume, entered
+  t.mock.method(Date, 'now', () => now)
+  const repo = repository(), runs = createRuns(repo, grid, { inlineLandMs: 0 })
+  await runs.start('A', 'restart', 1000, loop[0])
+  assert.ok((await runs.finish('A', 'restart', 1120, loop)).land_pending)
+  const read = new Promise(resolve => { entered = resolve })
+  const snapshot = await repo.getMapView('park-map')
+  t.mock.method(repo, 'getMapView', () => new Promise(resolve => { resume = resolve; entered() }), { times: 1 })
+  now += 60000
+  const first = runs.dispatchLandSettlements()
+  await read
+  const worker = createRuns(repo, grid)
+  now += 60000
+  assert.deepEqual(await worker.dispatchLandSettlements(), { completed: 0, retry: 0 })
+  now += 60000
+  assert.deepEqual(await worker.dispatchLandSettlements(), { completed: 1, retry: 0 })
+  resume(snapshot)
+  await first
+  assert.equal((await repo.get('park-map')).revision, 1)
+  assert.equal((await worker.achievements('A')).milestones.total_gain.value, 10000)
+  assert.equal((await worker.playerSummary('A')).area_m2, 10000)
+})
+
+test('长轨迹先存完整点位，补算失败不阻塞其他跑步，退避后继续恢复', async t => {
+  let now = 100000
+  t.mock.method(Date, 'now', () => now)
+  t.mock.method(console, 'warn', () => {})
+  const repo = repository(), model = new Grid(), runs = createRuns(repo, model)
+  const points = Array.from({ length: 5161 }, (_, i) => ({ ...loop[i % 4], timestamp: 1000 + i * 30 }))
+  await runs.start('A', 'long-retry', 1000, points[0])
+  const pending = await runs.finish('A', 'long-retry', points.at(-1).timestamp, points)
+  assert.ok(pending.land_pending)
+  assert.equal(pending.valid_point_count, 5161)
+  assert.deepEqual((await runs.get('A', 'long-retry')).points, points)
+  const second = createRuns(repo, model, { inlineLandMs: 0 })
+  await second.start('B', 'other', 1000, loop[0])
+  assert.ok((await second.finish('B', 'other', 1120, loop)).land_pending)
+  t.mock.method(model, 'settle', () => { throw Error('clip failure') }, { times: 1 })
+  now += 60000
+  assert.deepEqual(await second.dispatchLandSettlements(), { completed: 1, retry: 1 })
+  assert.ok((await runs.get('A', 'long-retry')).result.land_pending)
+  assert.equal((await runs.get('B', 'other')).result.area_m2, 10000)
+  assert.deepEqual(await second.dispatchLandSettlements(), { completed: 0, retry: 0 })
+  now += 120000
+  assert.deepEqual(await runs.dispatchLandSettlements(), { completed: 1, retry: 0 })
+  const result = (await runs.get('A', 'long-retry')).result
+  assert.equal(result.land_pending, undefined)
+  assert.equal(result.area_m2, 10000)
+  assert.equal(result.distance_m, pending.distance_m)
+  assert.equal((await second.achievements('A')).milestones.total_distance.value, pending.distance_m)
+})
+
+test('省界计算分多次接力时先保存全国成绩，分省里程与一次算完整条轨迹相同', async t => {
+  let now = 100000
+  t.mock.method(Date, 'now', () => now)
+  const [x, y] = grid.toXY(31.724751, 121.151915)
+  const points = Array.from({ length: 107 }, (_, i) => fix(1000 + i * 30, x + (i % 2 ? 50 : -50), y))
+  const submit = async (repo, options) => {
+    const runs = createRuns(repo, grid, options)
+    await runs.start('A', 'jump', 1000, points[0])
+    return runs.finish('A', 'jump', points.at(-1).timestamp, points)
+  }
+  const reference = repository(), repo = repository()
+  const expected = await submit(reference)
+  const pending = await submit(repo, { inlineProvinceMs: 0 })
+  assert.equal(pending.land_pending, true)
+  assert.equal(pending.distance_m, expected.distance_m)
+  const national = scoreKey('national', 'A')
+  assert.equal(repo.scores.get(national).distance_units, reference.scores.get(national).distance_units)
+  assert.equal(repo.scores.has(scoreKey('province', '310000')), false)
+  now += 60000
+  const worker = createRuns(repo, grid, { backgroundProvinceMs: 0 })
+  assert.deepEqual(await worker.dispatchLandSettlements(), { completed: 0, retry: 0 })
+  assert.equal((await worker.get('A', 'jump')).status, 'finished')
+  assert.deepEqual(await worker.finish('A', 'jump', 5000), pending)
+  assert.equal(repo.scores.has(scoreKey('province', '310000')), false)
+  now += 60000
+  const next = createRuns(repo, grid)
+  const results = await Promise.all([next.dispatchLandSettlements(), createRuns(repo, grid).dispatchLandSettlements()])
+  assert.equal(results[0].completed + results[1].completed, 1)
+  const saved = [...repo.docs.values()].find(doc => doc.run_id === 'jump')
+  const baseline = [...reference.docs.values()].find(doc => doc.run_id === 'jump')
+  assert.equal(saved.province_progress, undefined)
+  assert.equal(saved.land_due_at, undefined)
+  assert.deepEqual(saved.province_distances, baseline.province_distances)
+  assert.ok(saved.province_distances['310000'] && saved.province_distances['320000'])
+  assert.deepEqual(await next.finish('A', 'jump', 5000), expected)
+  assert.equal(repo.scores.size, reference.scores.size)
+  for (const [id, row] of reference.scores) assert.equal(repo.scores.get(id).distance_units, row.distance_units)
+  assert.deepEqual(await next.achievements('A'), await createRuns(reference, grid).achievements('A'))
 })

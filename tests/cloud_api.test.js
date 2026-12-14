@@ -29,11 +29,24 @@ function database() {
     return selected
   }
   const accumulator = op => expr => ({ [op]: expr })
+  function evaluate(expr, doc) {
+    if (typeof expr === 'function') return expr(doc)
+    if (expr === '$entries.subject') return doc.entries.map(entry => entry.subject)
+    return typeof expr === 'string' && expr.startsWith('$') ? fields(doc, expr.slice(1)) : expr
+  }
   const reads = []
+  let pendingLosses = 0
   const db = {
     command: {
       inc: amount => value => (value || 0) + amount,
-      aggregate: { push: accumulator('$push'), sum: accumulator('$sum'), max: accumulator('$max'), min: accumulator('$min') },
+      aggregate: {
+        push: accumulator('$push'), sum: accumulator('$sum'), max: accumulator('$max'), min: accumulator('$min'),
+        size: expr => doc => evaluate(expr, doc).length,
+        lt: ([a, b]) => doc => evaluate(a, doc) < evaluate(b, doc),
+        in: ([val, arr]) => doc => evaluate(arr, doc).includes(evaluate(val, doc)),
+        or: terms => doc => terms.some(term => evaluate(term, doc)),
+        cond: ([condition, yes, no]) => doc => evaluate(evaluate(condition, doc) ? yes : no, doc)
+      },
       and: terms => row => terms.every(term => matchesFilter(row, term)),
       or: terms => row => terms.some(term => matchesFilter(row, term)),
       exists: exists => value => (value !== undefined) === exists,
@@ -51,6 +64,7 @@ function database() {
       const select = filter => [...documents.values()].filter(row => matchesFilter(row, filter))
       return {
         doc: key => ({
+          remove: async () => documents.delete(key),
           update: async ({ data }) => {
             const doc = documents.get(key)
             if (!doc) return { stats: { updated: 0 } }
@@ -65,7 +79,7 @@ function database() {
           set: async ({ data }) => documents.set(key, structuredClone({ _id: key, ...data }))
         }),
         aggregate() {
-          let rows, scope, cap, group, bucket
+          let rows, scope, cap, group, bucket, added, join
           return {
             match(filter) { rows = select(filter); scope = filter.board; return this },
             sort(order) {
@@ -81,6 +95,8 @@ function database() {
             limit(n) { cap = n; rows = rows.slice(0, n); return this },
             group(spec) { group = spec; return this },
             bucket(spec) { bucket = spec; return this },
+            addFields(spec) { added = spec; return this },
+            lookup(spec) { join = spec; return this },
             async end() {
               if (name === 'running_state') {
                 const groups = new Map()
@@ -102,13 +118,22 @@ function database() {
                 return { list: [...groups.values()] }
               }
               assert.equal(name, 'running_scores')
-              if (scope.split(':')[0] === 'national') assert.equal(cap, 500)
+              if (scope.split(':')[0] === 'national') assert.equal(cap, 500 + (group.entries.$push.reached ? pendingLosses : 0))
               reads.push(scope)
               const doc = { _id: group._id }
               for (const [field, accumulator] of Object.entries(group)) {
                 if (field === '_id') continue
                 doc[field] = rows.map(row => Object.fromEntries(Object.entries(accumulator.$push)
                   .map(([key, expr]) => [key, fields(row, expr.slice(1))])))
+              }
+              if (rows.length && join) {
+                assert.equal(join.from, 'running_scores')
+                assert.equal(join.foreignField, '_id')
+                for (const [field, expr] of Object.entries(added)) doc[field] = evaluate(expr, doc)
+                const key = doc[join.localField]
+                if (key != null) reads.push('running_scores:lookup')
+                const hit = collections[join.from].get(key)
+                doc[join.as] = hit ? [structuredClone(hit)] : []
               }
               return { list: rows.length ? [doc] : [] }
             }
@@ -144,7 +169,7 @@ function database() {
     },
     runTransaction(work) { return work(this) }
   }
-  return { repo: createRepository(db), reads }
+  return { repo: createRepository(db), reads, expectLosses(n) { pendingLosses = n } }
 }
 
 test('成绩在事务内直接累加，夺地和仅增加里程时分别保留另一项的达成时间', async () => {
@@ -179,11 +204,14 @@ test('running routes use the WeChat caller, preserve map ownership and keep trac
       assert.equal(error.code, 'login_required', action)
     }
   }
-  const account = await call('login', { avatar_base64 })
+  assert.equal((await call('signIn', alice, {})).error.code, 'login_required')
+  const account = await call('signIn', bob)
   assert.ok(account.player_id, JSON.stringify(account))
+  assert.equal(account.player_id, playerId(alice))
+  assert.equal(account.avatar_url, '')
   const other = await call('login', { avatar_base64 }, bob)
   const expected = { expected_player: account.player_id }
-  for (const action of ['login', 'map', 'leaderboard', 'me', 'start', 'append', 'finish', 'getRun', 'logout', 'updateAvatar', 'updateNickname',
+  for (const action of ['signIn', 'login', 'map', 'leaderboard', 'me', 'start', 'append', 'finish', 'getRun', 'logout', 'updateAvatar', 'updateNickname',
     'achievements', 'recordShare', 'lossReports', 'lossReportBoundary', 'subscribeLossNotice', 'shareStandings']) {
     const { error } = await call(action, expected, bob)
     assert.equal(error.status, 409, action)
@@ -247,12 +275,16 @@ test('running routes use the WeChat caller, preserve map ownership and keep trac
   assert.equal((await call('leaderboard', {period:'year'})).error.code, 'invalid_period')
   assert.equal((await call('map', { bounds: {} })).error.code, 'invalid_region')
   await call('logout')
-  for (const action of ['map', 'leaderboard']) {
+  for (const action of ['login', 'map', 'leaderboard']) {
     assert.equal((await call(action, expected)).error.code, 'login_required')
   }
+  assert.deepEqual(await call('signIn'), renamed)
+  assert.equal((await call('me')).area_m2, 10000)
 })
 
-test('失地战报和微信提醒只归属原领主，重试完赛后各一条', async () => {
+test('补传失地战报和微信提醒都按易主时间发送给原领主，重试完赛后各一条', async t => {
+  const published = Date.parse('2026-05-02T08:15:37.123+08:00')
+  t.mock.method(Date, 'now', () => published)
   const { repo } = database()
   const grid = new Grid()
   const first = { APPID: 'demo', OPENID: 'first' }, second = { APPID: 'demo', OPENID: 'second' }
@@ -260,10 +292,11 @@ test('失地战报和微信提醒只归属原领主，重试完赛后各一条',
     await repo.set('a' + playerId(context).slice(3, 34), { avatar_url: 'cloud://avatar', display_name: name, runner_number: 1 })
   }
   const delivered = []
+  const env = { LOSS_NOTICE_TEMPLATE_ID: 'test-template' }
   const notices = createLossNotices(repo, {
     openapi: () => ({ subscribeMessage: { send: message => { delivered.push(message); return { errCode: 0 } } } })
-  }, { env: { LOSS_NOTICE_TEMPLATE_ID: 'test-template' } })
-  const handle = createHandler(grid, createRuns(repo, grid), createAccounts(repo, {}), notices)
+  }, { env })
+  const handle = createHandler(grid, createRuns(repo, grid, { env }), createAccounts(repo, {}), notices)
   const call = (context, action, fields) => handle({ action, ...fields }, context)
   assert.equal((await call({}, 'lossReports')).error.code, 'login_required')
   const grant = { template_id: 'test-template', grant_id: 'approved-once', env_version: 'trial', openid: second.OPENID }
@@ -282,6 +315,8 @@ test('失地战报和微信提醒只归属原领主，重试完赛后各一条',
   assert.equal(inbox.reports.length, 1)
   assert.equal(inbox.reports[0].challenger_name, '乙')
   assert.equal(inbox.reports[0].area_m2, 10000)
+  assert.equal(inbox.reports[0].ended_at, 1100)
+  assert.equal(inbox.reports[0].settled_at, published / 1000)
   assert.equal(inbox.notification.subscribed, false)
   assert.equal(inbox.next_cursor, null)
   assert.deepEqual((await call(second, 'lossReports', { player_id: playerId(first) })).reports, [])
@@ -304,6 +339,7 @@ test('失地战报和微信提醒只归属原领主，重试完赛后各一条',
   assert.deepEqual(await notices.dispatch(), { sent: 1 })
   assert.equal(delivered[0].touser, first.OPENID)
   assert.equal(delivered[0].miniprogramState, 'trial')
+  assert.equal(delivered[0].data.time3.value, '2026-05-02 08:15')
 })
 
 
@@ -425,8 +461,35 @@ test('全国榜未满时复用榜单判断名次和零分，未登录请求在�
   assert.deepEqual(reads, ['running_state:doc', 'province:day:1970-01-01'])
 })
 
-test('榜满时一次返回500位，榜外同分、低分及零分各只点读本人一条成绩', async () => {
-  const { repo, reads } = database()
+test('榜单读取资料期间本人刚好完赛，名次和榜单使用同一次查询的成绩', async t => {
+  const { repo } = database()
+  const grid = new Grid(), runs = createRuns(repo, grid), accounts = createAccounts(repo, {})
+  const context = { APPID: 'cap', OPENID: 'viewer' }
+  const { player_id } = await accounts.signIn(context)
+  const board = 'national:day:1970-01-01'
+  for (let i = 0; i < 500; i++) {
+    const subject = playerId({ APPID: 'cap', OPENID: 'runner' + i })
+    await repo.set('a' + subject.slice(3, 34), { runner_number: i + 2, avatar_url: '' })
+    await repo.setScore(scoreKey(board, subject), { board, subject, distance_units: 500000, distance_reached_at: 1000 })
+  }
+  const handle = createHandler(grid, runs, accounts, undefined, () => 1400)
+  const query = () => handle({ action: 'leaderboard', metric: 'distance', include_self: true }, context)
+  await runs.start(player_id, 'concurrent', 1000, { ...grid.origin, accuracy: 5, timestamp: 1000 })
+  const profiles = accounts.publicProfiles
+  t.mock.method(accounts, 'publicProfiles', async players => {
+    await runs.finish(player_id, 'concurrent', 1400, [{ ...grid.toGeo(1000, 0), accuracy: 5, timestamp: 1400 }])
+    return profiles(players)
+  }, { times: 1 })
+  const before = await query()
+  assert.equal(before.entries[0].value, 500)
+  assert.deepEqual(before.self, { player_id, value: 0, rank: null })
+  const after = await query()
+  assert.equal(after.entries[0].player_id, player_id)
+  assert.deepEqual(after.self, { player_id, value: 1000, rank: 1 })
+})
+
+test('榜满时只关联榜外本人成绩，待扣面积影响排名和榜外数值', async () => {
+  const { repo, reads, expectLosses } = database()
   const grid = new Grid()
   const now = Date.parse('2024-04-03T12:00:00+08:00') / 1000
   const handle = createHandler(grid, createRuns(repo, grid), createAccounts(repo, {}), undefined, () => now)
@@ -465,7 +528,7 @@ test('榜满时一次返回500位，榜外同分、低分及零分各只点读�
     assert.equal(last.display_name, earlier.name)
     assert.equal(last.rank, 500)
     assert.deepEqual(board.self, { player_id: earlier.subject, rank: 500, value: last.value })
-    const extraRead = ['running_state:doc', weekly, 100, 100, 100, 100, 100, 'running_scores:doc']
+    const extraRead = ['running_state:doc', weekly, 'running_scores:lookup', 100, 100, 100, 100, 100]
     assert.deepEqual((await call(later)).self, { player_id: later.subject, rank: null, outside_limit: true, value: last.value })
     assert.deepEqual(reads, extraRead)
     assert.deepEqual((await call(outside)).self, {
@@ -475,6 +538,20 @@ test('榜满时一次返回500位，榜外同分、低分及零分各只点读�
     assert.deepEqual((await call(zero)).self, { player_id: zero.subject, rank: null, value: 0 })
     assert.deepEqual(reads, extraRead)
   }
+
+  expectLosses(1)
+  async function afterLoss(viewer) {
+    reads.length = 0
+    const pending = { losses: new Map([[viewer.subject, -50]]), at: 2000 }
+    return repo.scoreBoard('area', 'national', 'week:2024-04-01', pending, viewer.subject)
+  }
+  const demoted = await afterLoss(earlyArea)
+  assert.equal(demoted.entries.at(-1).subject, earlyDistance.subject)
+  assert.deepEqual(demoted.self, { rank: null, value: 4.5, outside_limit: true })
+  assert.deepEqual(reads, [weekly])
+  const below = await afterLoss(outside)
+  assert.deepEqual(below.self, { rank: null, value: 0.5, outside_limit: true })
+  assert.deepEqual(reads, [weekly, 'running_scores:lookup'])
 })
 
 test('个人跑步从有效里程满 300 米起记，按北京时间归档并汇总跨年周、闰月和分块结算', async () => {
@@ -586,7 +663,7 @@ test('同一完赛时间按编号稳定翻页，明细查询可以省略轨迹�
   await repo.set('a' + player.slice(3, 34), { runner_number: 1, avatar_url: 'cloud://avatar', display_name: '跑者' })
   const ended_at = Date.parse('2026-11-24T10:00:00+08:00') / 1000
   const run = { player_id: player, ended_at, started_at: ended_at - 960, point_count: 3,
-    points: { blocks: ['unread-track'] } }
+    points: { blocks: [{ id: 'unread-track', count: 3, last: ended_at }], tail: [] } }
   const stats = { distance_m: 2000, duration_s: 960, pace_s_per_km: 480, best_split_s_per_km: 445, valid_loop: false }
   const full = { ...stats, reason_messages: ['轨迹未闭合'], outcomes: [] }
   await repo.set('result-block', { bytes: Buffer.from(JSON.stringify(full)).toString('base64') })
@@ -649,5 +726,304 @@ test('个人资料只为微信登录账号的当前头像签发 COS 地址，签
   ]) {
     response = failure
     assert.deepEqual(await call(alice), { ...account, avatar_display_url: '' })
+  }
+  const empty = { APPID: 'profile', OPENID: 'empty' }
+  await handle({ action: 'signIn' }, empty)
+  const previousCalls = signed.length
+  assert.equal((await call(empty)).avatar_display_url, '')
+  assert.equal(signed.length, previousCalls)
+})
+
+test('完赛接口在领地计算中断后仍可查到轨迹、统计和历史，后台恢复只刷新领地', async t => {
+  let now = 1740000000000
+  t.mock.method(Date, 'now', () => now)
+  t.mock.method(console, 'warn', () => {})
+  const { repo } = database()
+  const grid = new Grid()
+  const runs = createRuns(repo, grid)
+  const handle = createHandler(grid, runs, createAccounts(repo, {}))
+  const run_id = 'finish-after-map-failure'
+  const call = (action, fields) => handle({ action, run_id, ...fields }, { APPID: 'demo', OPENID: 'runner' })
+  await call('signIn')
+  const points = [[0,0], [100,0], [100,100], [0,100], [0,0]].map(([x,y], i) =>
+    ({ ...grid.toGeo(x, y), accuracy: 3, timestamp: now / 1000 - 120 + i * 30 }))
+  await call('start', { first_point: points[0] })
+  t.mock.method(grid, 'measureArea', () => { throw Error('polygon error') }, { times: 1 })
+  const pending = await call('finish', { points, ended_at: now / 1000 })
+  assert.ok(pending.land_pending)
+  assert.equal(pending.distance_m, 400)
+  assert.equal(pending.duration_s, 120)
+  assert.equal(pending.pace_s_per_km, 300)
+  assert.deepEqual((await call('getRun')).points, points)
+  assert.deepEqual((await call('getRun', { include_points: false })).result, pending)
+  assert.equal((await call('runHistory')).runs[0].land_pending, true)
+  const summary = (await call('me')).running_summary
+  assert.equal(summary.count, 1)
+  assert.equal(summary.distance_m, 400)
+  now += 60000
+  assert.equal((await call('dispatchLandSettlements')).error.code, 'not_found')
+  assert.deepEqual(await createRuns(repo, new Grid()).dispatchLandSettlements(), { completed: 1, retry: 0 })
+  const complete = await call('finish', { ended_at: now / 1000 })
+  assert.equal(complete.land_pending, undefined)
+  assert.equal(complete.area_m2, 10000)
+  assert.equal(complete.ended_at, pending.ended_at)
+  assert.deepEqual((await call('getRun', { include_points: false })).result, complete)
+  assert.deepEqual((await call('me')).running_summary, summary)
+  const history = await call('runHistory')
+  assert.equal(history.runs.length, 1)
+  assert.equal(history.runs[0].valid_loop, true)
+  assert.equal(history.runs[0].land_pending, undefined)
+})
+
+async function runApi(run_id, options) {
+  const { repo, reads } = database()
+  const grid = new Grid()
+  const runs = createRuns(repo, grid, options)
+  const handle = createHandler(grid, runs, createAccounts(repo, {}))
+  const call = (action, fields) => handle({ action, run_id, ...fields }, { APPID: 'demo', OPENID: 'runner' })
+  const { player_id } = await call('signIn')
+  reads.length = 0
+  return { repo, reads, grid, runs, call, player_id }
+}
+
+test('增量轨迹分批上传 3600 点，修正后清理旧块，舍弃后清空全部轨迹块', async () => {
+  const { repo, reads, call } = await runApi('stationary')
+  const key = 'r' + require('node:crypto').createHash('sha256').update('stationary').digest('hex').slice(0, 31)
+  const points = Array.from({ length: 3600 }, (_, timestamp) => ({ latitude: 31, longitude: 121, accuracy: 5, timestamp }))
+  await call('start', { first_point: points[0] })
+  for (let i = 0; i < points.length; i += 120) {
+    assert.equal((await call('append', { points: points.slice(i, i + 120) })).point_count, i + 120)
+  }
+  assert.deepEqual(reads.filter(Number.isInteger), [])
+  const ids = async () => (await repo.get(key)).points.blocks.map(block => block.id)
+  const before = await ids()
+  points[123].accuracy = 1
+  await call('append', { points: [points[123]] })
+  const after = await ids()
+  assert.notEqual(after[0], before[0])
+  assert.deepEqual(after.slice(1), before.slice(1))
+  assert.equal(await repo.get(before[0]), null)
+  assert.deepEqual((await call('getRun')).points, points)
+  assert.equal((await call('finish', { ended_at: 3600 })).recorded, false)
+  assert.equal((await repo.getDocuments(after)).size, 0)
+  assert.equal((await repo.get(key)).points, undefined)
+})
+
+test('长跑分页逐页还原 14400 点和超大结算，拒绝失效、非法或错用的游标', async () => {
+  const run_id = 'paged'
+  const { runs, call, player_id } = await runApi(run_id)
+  // A long jump per sample produces enough distinct kilometre marks to page the receipt.
+  const points = Array.from({ length: 14400 }, (_, timestamp) =>
+    ({ latitude: 0, longitude: timestamp % 2 ? 0.021 : 0, timestamp, accuracy: 3 }))
+  await call('start', { first_point: points[0] })
+  await call('append', { points })
+  const live = await call('getRun')
+  assert.ok(live.next_cursor)
+  const receipt = await call('finish', { ended_at: 14400 })
+  assert.ok(receipt.result_cursor)
+  assert.ok(Buffer.byteLength(JSON.stringify(receipt)) < 1024 * 1024)
+  for (const fields of [{ cursor: live.next_cursor }, { cursor: 'bad' }]) {
+    assert.equal((await call('getRun', fields)).error.code, 'invalid_cursor')
+  }
+  async function collect(cursor, include_points) {
+    const pages = []
+    do {
+      const page = await call('getRun', { cursor, include_points })
+      assert.ok(Buffer.byteLength(JSON.stringify(page)) < 1024 * 1024)
+      pages.push(page)
+      assert.ok(pages.length < 10)
+      cursor = page.next_cursor
+    } while (cursor)
+    assert.ok(pages.length > 1)
+    return pages
+  }
+  const track = await collect(undefined, true)
+  assert.deepEqual(track[0].result, receipt)
+  assert.deepEqual(track.flatMap(page => page.points), points)
+  const wrong = await call('getRun', { cursor: track[0].next_cursor, include_points: false })
+  assert.equal(wrong.error.code, 'invalid_cursor')
+  const chunks = await collect(receipt.result_cursor, false)
+  const result = Buffer.concat(chunks.map(page => Buffer.from(page.result_chunk, 'base64')))
+  assert.deepEqual(JSON.parse(result.toString()), await runs.finish(player_id, run_id, 14400))
+})
+
+test('地图查询对 250 位领主去重分三批读取，重复领主与地块顺序保持一致', async () => {
+  const { buildLandIndex } = require('../cloudfunctions/running/land-index')
+  const { repo, reads, grid, call } = await runApi('map')
+  const owners = Array.from({ length: 250 }, (_, i) => playerId({ APPID: 'demo', OPENID: 'owner' + i }))
+  for (let i = owners.length - 1; i >= 0; i--) {
+    await repo.set('a' + owners[i].slice(3, 34), { runner_number: i + 1, display_name: '领主' + i, avatar_url: '' })
+  }
+  const lands = [...owners, owners[3], owners[198]].map((owner, id) => {
+    const x = id * 2
+    return { id, owner, pace_s_per_km: 400, shape: [[[x, 0], [x + 1, 0], [x + 1, 1], [x, 1], [x, 0]]] }
+  })
+  const viewRoot = await buildLandIndex(repo, [], lands, (_, value) => ({ value }))
+  await repo.set('park-map', { origin: grid.origin, revision: 1, viewRevision: 1, viewRoot })
+  const { territories } = await call('map')
+  assert.deepEqual(reads.slice(-3), [100, 100, 50])
+  assert.equal(reads[0], 2, '账号和地图版本合并查询')
+  assert.ok(!reads.includes('running_state:doc'))
+  assert.deepEqual(territories.map(t => [t.id, t.owner, t.owner_display_name]),
+    lands.map(({ id, owner }) => [id, owner, '领主' + owners.indexOf(owner)]))
+})
+
+test('地图 153 块地只需两轮读取，复用实例后改名、易主、退出和地图清空立即生效', async t => {
+  const { updateLandIndex, indexHead } = require('../cloudfunctions/running/land-index')
+  const { repo, grid, call, player_id } = await runApi('map-read')
+  const owners = [player_id, playerId({ APPID: 'demo', OPENID: 'other' })]
+  await repo.set('a' + owners[1].slice(3, 34), { runner_number: 2, display_name: '乙', avatar_url: 'cloud://test/b.jpg' })
+  const lands = Array.from({ length: 227 }, (_, id) => {
+    const x = id % 17 * 25 + (id >= 153 ? 10000 : 0), y = Math.floor(id / 17) * 25
+    return { id, owner: owners[id % 2], pace_s_per_km: 300, settlementOrder: [1, id],
+      shape: [[[x, y], [x+20, y], [x+20, y+20], [x, y+20], [x, y]]] }
+  })
+  const branches = new Map(), pack = (_, value) => ({ value })
+  async function publish(previous, removed, added, revision) {
+    const viewRoot = await updateLandIndex(repo, previous, removed, added, pack, branches)
+    const viewHead = indexHead(viewRoot, branches)
+    await repo.set('park-map', { origin: grid.origin, revision, viewRevision: revision, viewRoot, viewHead })
+    return viewRoot
+  }
+  const root = await publish(null, [], lands, 1)
+  const events = []
+  for (const name of ['getDocuments', 'getProfiles']) {
+    const original = repo[name]
+    t.mock.method(repo, name, async keys => {
+      const label = name === 'getProfiles' ? 'profiles' : keys.includes('park-map') ? 'session' : keys[0][0] + keys.length
+      events.push(label)
+      await new Promise(resolve => setImmediate(resolve))
+      events.push('done')
+      return original(keys)
+    })
+  }
+  const cold = await call('map')
+  assert.equal(cold.territories.length, 153)
+  assert.deepEqual(events.slice(0, 2), ['session', 'done'])
+  assert.deepEqual(events.slice(2, 5).sort(), ['profiles', 't100', 't53'])
+  assert.deepEqual(events.slice(5), ['done', 'done', 'done'])
+  events.length = 0
+  await call('updateNickname', { nickname: '新昵称' })
+  const warm = await call('map')
+  assert.equal(warm.territories[0].owner_display_name, '新昵称')
+  assert.deepEqual(warm.territories.map(row => row.geometry), cold.territories.map(row => row.geometry))
+  assert.deepEqual(events, ['session', 'done', 'profiles', 'done'])
+  const changed = { ...lands[0], owner: owners[1], pace_s_per_km: 270 }
+  await publish(root, [lands[0]], [changed], 2)
+  events.length = 0
+  const after = await call('map')
+  assert.equal(after.territories[0].owner_avatar_url, 'cloud://test/b.jpg')
+  assert.equal(after.territories[0].pace_s_per_km, 270)
+  assert.deepEqual(events.filter(x => x.startsWith('t')), ['t1'])
+  await repo.remove('park-map')
+  assert.deepEqual((await call('map')).territories, [])
+  await publish(null, [], [changed], 1)
+  assert.equal((await call('map')).territories.length, 1)
+  await call('logout')
+  events.length = 0
+  assert.equal((await call('map')).error.code, 'login_required')
+  assert.deepEqual(events, ['session', 'done'])
+})
+
+test('分享成绩在省榜和领地补算完成前返回两项待处理标记，补算后返回完整贡献', async t => {
+  let now = 1740000000000
+  t.mock.method(Date, 'now', () => now)
+  const { call, grid, runs } = await runApi('share-pending', { inlineProvinceMs: 0 })
+  const points = [[0,0], [100,0], [100,100], [0,100], [0,0]].map(([x, y], i) =>
+    ({ ...grid.toGeo(x, y), accuracy: 3, timestamp: now / 1000 - 120 + i * 30 }))
+  await call('start', { first_point: points[0] })
+  await call('finish', { points, ended_at: now / 1000 })
+  const pending = await call('shareStandings')
+  assert.equal(pending.province_pending, true)
+  assert.equal(pending.land_pending, true)
+  assert.equal(pending.national.distance.value, 400)
+  assert.deepEqual(pending.provinces, [])
+  now += 60000
+  await runs.dispatchLandSettlements()
+  const final = await call('shareStandings')
+  assert.equal(final.province_pending, undefined)
+  assert.equal(final.land_pending, undefined)
+  assert.deepEqual(final.provinces.map(row => [row.region_code, row.distance_m, row.area_m2]), [['310000', 400, 10000]])
+})
+
+test('128 人同时失地时分批记账，中断期间查榜、持地、战报与恢复后相同', async t => {
+  let now = 1740000000000
+  t.mock.method(Date, 'now', () => now)
+  t.mock.method(console, 'warn', () => {})
+  const { repo, expectLosses } = database()
+  const grid = new Grid(), runs = createRuns(repo, grid)
+  const start = now / 1000
+  async function rectangle(player, x, y, w, h, step) {
+    const points = [[x,y], [x+w,y], [x+w,y+h], [x,y+h], [x,y]].map(([a, b], i) =>
+      ({ ...grid.toGeo(a, b), accuracy: 3, timestamp: start + i * step }))
+    await runs.start(player, player, start, points[0])
+    return runs.finish(player, player, start + 4 * step, points)
+  }
+  for (let i = 0; i < 128; i++) {
+    await rectangle('p' + i, i % 16 * 60, Math.floor(i / 16) * 100, 60, 100, 30)
+  }
+  for (let i = 0; i < 501; i++) {
+    const subject = 'other' + i
+    await repo.setScore(scoreKey('national', subject), { board: 'national', subject, area_units: 1000 - i, area_reached_at: now })
+  }
+  // Lose the response after one committed batch. Replaying it would double-debit the owners.
+  const transact = repo.transaction
+  const calls = []
+  let lost = false
+  repo.transaction = async work => {
+    let n = 0, cursor
+    const result = await transact(tx => work(Object.fromEntries(Object.entries(tx).map(([name, fn]) =>
+      [name, (...args) => {
+        n++
+        if (name === 'set' && args[0] === 'park-map') cursor = args[1].transfer?.offset
+        return fn(...args)
+      }]))))
+    calls.push(n)
+    if (!lost && cursor) {
+      lost = true
+      throw Error('commit reply lost')
+    }
+    return result
+  }
+  const first = await rectangle('winner', 0, 0, 960, 800, 200)
+  assert.equal(first.land_pending, undefined)
+  assert.equal(first.outcomes.filter(part => part.outcome === 'captured').length, 128)
+  assert.deepEqual(await runs.finish('winner', 'winner', start + 800), first)
+  const map = await repo.getMapView('park-map')
+  const job = await repo.get(map.transfer.key)
+  assert.equal(job.transfers.length, 128)
+  assert.equal(map.transfer.offset, 6)
+  const { owner, report } = job.transfers.at(-1)
+  expectLosses(122)
+  const board = await runs.leaderboard('area', 'national', undefined, owner)
+  assert.equal(board.entries.length, 500)
+  assert.equal(board.entries[0].subject, 'winner')
+  assert.equal(board.entries.at(-1).subject, 'other498')
+  assert.deepEqual(board.self, { rank: null, value: 0 })
+  const holdings = await runs.playerSummary(owner)
+  assert.equal(holdings.area_m2, 0)
+  const inbox = await runs.lossReports(owner)
+  assert.deepEqual(inbox.reports.map(r => r.id), [report.id])
+  assert.equal(inbox.reports[0].settled_at, map.transfer.at / 1000)
+  assert.equal(inbox.reports[0].ended_at, first.ended_at)
+  const boundary = await runs.lossReportBoundary(owner, report.id, 0)
+  assert.equal(boundary.geometry.type, 'Polygon')
+  await assert.rejects(runs.lossReportBoundary('winner', report.id, 0), { code: 'report_not_found' })
+  now += 60000
+  const worker = createRuns(repo, grid)
+  const status = await worker.dispatchLandSettlements()
+  assert.equal(status.completed, 1)
+  assert.equal((await repo.getMapView('park-map')).transfer, undefined)
+  assert.equal((await repo.get(map.transfer.key)).transfers, undefined)
+  assert.ok(Math.max(...calls) <= 52)
+  assert.deepEqual(await worker.leaderboard('area', 'national', undefined, owner), board)
+  assert.deepEqual(await worker.playerSummary(owner), holdings)
+  assert.deepEqual(await worker.lossReports(owner), inbox)
+  assert.deepEqual(await worker.lossReportBoundary(owner, report.id, 0), boundary)
+  for (const entry of job.transfers) {
+    const score = await repo.getScore(scoreKey('national', entry.owner))
+    assert.equal(score.area_units, 0)
+    assert.equal(score.area_reached_at, map.transfer.at)
+    assert.equal((await repo.lossReportRows(entry.owner, null, 2)).length, 1)
   }
 })

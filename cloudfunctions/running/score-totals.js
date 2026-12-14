@@ -1,10 +1,12 @@
 'use strict'
 
 const { createHash } = require('node:crypto')
+const { performance } = require('node:perf_hooks')
 const { catalog, getRegion } = require('./regions')
 
 const AREA_UNITS = 100
 const DISTANCE_UNITS = 1000
+const NATIONAL_LIMIT = 500
 const BEIJING_OFFSET_SECONDS = 8 * 60 * 60
 const cityProvince = new Map(catalog.flatMap(province => province.cities.map(city => [city.code, province.code])))
 
@@ -53,16 +55,26 @@ function candidateProvinces(grid, points) {
     (east - west > 180 || west <= bbox[2] && east >= bbox[0]))
 }
 
-function provinceDistances(grid, paths) {
-  const totals = {}
-  for (const points of paths) {
-    if (points.length < 2) continue
-    for (const province of candidateProvinces(grid, points)) {
-      const meters = getRegion('province', province.code).trackDistance(grid, points)
-      if (meters > 0) totals[province.code] = (totals[province.code] || 0) + meters
+// Repeated jumps across several provinces can cost more than the whole finish
+// request. Resume at a segment boundary, retaining unrounded metres per province.
+function measureProvinces(grid, points, budgetMs = Infinity, progress) {
+  const deadline = performance.now() + budgetMs
+  const totals = { ...progress?.totals }
+  const candidates = candidateProvinces(grid, points)
+  let offset = progress?.offset || 0
+  for (let index = progress?.index || 0; index < candidates.length; index++) {
+    const { code } = candidates[index]
+    const province = getRegion('province', code)
+    while (offset + 1 < points.length) {
+      const end = Math.min(offset + 32, points.length - 1)
+      const meters = province.trackDistance(grid, points.slice(offset, end + 1), totals[code])
+      if (meters > 0) totals[code] = meters
+      offset = end
+      if (performance.now() >= deadline) return { progress: { index, offset, totals } }
     }
+    offset = 0
   }
-  return totals
+  return { totals }
 }
 
 function groupCityDistances(cities) {
@@ -74,30 +86,48 @@ function groupCityDistances(cities) {
   return provinces
 }
 
-function provinceLandUnits(grid, land) {
+function provinceLandAreas(grid, land, check) {
   const totals = {}
   for (const province of candidateProvinces(grid, land.shape[0])) {
+    check?.()
     const area = getRegion('province', province.code).landArea(grid, land)
-    const units = Math.round(area * AREA_UNITS)
-    if (units) totals[province.code] = units
+    if (area > 0) totals[province.code] = area
   }
   return totals
 }
 
-function claimedProvinceUnits(grid, outcomes) {
+function roundedAreas(areas) {
+  const totals = {}
+  for (const [code, area] of Object.entries(areas)) {
+    const units = Math.round(area * AREA_UNITS)
+    if (units) totals[code] = units
+  }
+  return totals
+}
+
+function provinceLandUnits(grid, land, check) {
+  return roundedAreas(provinceLandAreas(grid, land, check))
+}
+
+function claimedProvinceUnits(grid, outcomes, check) {
   const totals = {}
   for (const { outcome, geometry, area_m2 } of outcomes) {
     if (outcome !== 'claimed' || geometry?.type !== 'Polygon' || !(area_m2 > 0)) continue
-    const shape = geometry.coordinates.map(ring => ring.map(([lng, lat]) => grid.toXY(lat, lng)))
-    for (const [code, units] of Object.entries(provinceLandUnits(grid, { shape, area_m2 }))) {
-      totals[code] = (totals[code] || 0) + units
+    check?.()
+    const shape = geometry.coordinates.map(ring => grid.unwrapRoute(ring.map(([lng, lat]) => grid.toXY(lat, lng))))
+    for (const [code, area] of Object.entries(provinceLandAreas(grid, { shape, area_m2 }, check))) {
+      totals[code] = (totals[code] || 0) + area
     }
   }
-  return totals
+  return roundedAreas(totals)
+}
+
+function landUnits(land) {
+  return land.area_units ?? Math.round(land.area_m2 * AREA_UNITS)
 }
 
 function addLand(changes, grid, land, sign) {
-  addScore(changes, 'national', land.owner, sign * Math.round(land.area_m2 * AREA_UNITS), 0)
+  addScore(changes, 'national', land.owner, sign * landUnits(land), 0)
   const provinces = land.province_area_units || provinceLandUnits(grid, land)
   for (const [code, units] of Object.entries(provinces)) {
     addScore(changes, 'province', code, sign * units, 0)
@@ -111,7 +141,7 @@ function addDistance(changes, player, meters, provinces) {
   }
 }
 
-async function publishScores(tx, changes, runId, endedAt) {
+async function publishScores(tx, changes, runId, endedAt, reachedAt = Date.now()) {
   const periods = Object.values(scorePeriods(endedAt))
   const rows = []
   for (const [id, delta] of changes) {
@@ -124,13 +154,13 @@ async function publishScores(tx, changes, runId, endedAt) {
   }
   // Acquire score documents in the same order across concurrent settlements.
   rows.sort(([a], [b]) => a.localeCompare(b))
-  const reachedAt = Date.now()
   for (const [id, delta] of rows) {
     await tx.incrementScore(id, delta, runId, reachedAt)
   }
 }
 
 module.exports = {
-  scoreKey, scorePeriods, periodBoard, AREA_UNITS, DISTANCE_UNITS, provinceDistances, groupCityDistances, provinceLandUnits, claimedProvinceUnits,
+  NATIONAL_LIMIT, landUnits, provinceLandAreas,
+  scoreKey, scorePeriods, periodBoard, AREA_UNITS, DISTANCE_UNITS, measureProvinces, groupCityDistances, provinceLandUnits, claimedProvinceUnits,
   addLand, addDistance, publishScores
 }

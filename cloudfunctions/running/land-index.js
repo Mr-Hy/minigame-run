@@ -6,24 +6,29 @@ const { bounds } = require('./geometry')
 const FANOUT = 16
 const READ_BATCH = 100
 const IO_BATCH = 8
+const READ_BYTES = 768 * 1024
+const HEAD_BYTES = 64 * 1024
 const LAND_PREFIX = 't'
 const NODE_PREFIX = 'i'
 
-function contentKey(prefix, value) {
-  return prefix + createHash('sha256').update(JSON.stringify(value)).digest('hex').slice(0, 31)
+function contentKey(prefix, json) {
+  return prefix + createHash('sha256').update(json).digest('hex').slice(0, 31)
 }
 
 function landPayload(land) {
   const { id, owner, pace_s_per_km, shape } = land
   const payload = { id, owner, pace_s_per_km, shape }
-  for (const field of ['settlementOrder', 'area_m2', 'province_area_units']) {
+  for (const field of ['settlementOrder', 'area_m2', 'area_units', 'province_area_units']) {
     if (land[field] !== undefined) payload[field] = land[field]
   }
   return payload
 }
 
 function landRef(payload) {
-  return indexRef(bounds(payload.shape), contentKey(LAND_PREFIX, payload), payload.settlementOrder)
+  const json = JSON.stringify(payload)
+  const key = contentKey(LAND_PREFIX, json)
+  return { ...indexRef(bounds(payload.shape), key, payload.settlementOrder),
+    owner: payload.owner, bytes: Buffer.byteLength(json) }
 }
 
 // A split piece precedes its parent if the two keys have the same prefix.
@@ -88,7 +93,7 @@ function buildTree(lands, landRefs, record) {
       for (let y = 0; y < slice.length; y += FANOUT) {
         const children = slice.slice(y, y + FANOUT)
         const node = { children }
-        const key = contentKey(NODE_PREFIX, node)
+        const key = contentKey(NODE_PREFIX, JSON.stringify(node))
         record(key, node)
         next.push(indexRef(enclosingBox(children), key, lastChildOrder(children)))
       }
@@ -263,8 +268,9 @@ async function updateLandIndex(repo, root, removedLands, addedLands, pack, loade
     if (!ref || ref.key) return ref
     const children = ref.children.map(freeze)
     const node = { children }
-    const key = contentKey(NODE_PREFIX, node)
+    const key = contentKey(NODE_PREFIX, JSON.stringify(node))
     if (!loadedBranches.has(key)) pending.set(key, node)
+    loadedBranches.set(key, children)
     return indexRef(ref.bbox, key, lastChildOrder(children))
   }
   const result = freeze(root)
@@ -272,7 +278,52 @@ async function updateLandIndex(repo, root, removedLands, addedLands, pack, loade
   return result
 }
 
-async function queryLandIndex(repo, root, boxes, unpack, onSkipped, loadedBranches) {
+// Publish a bounded breadth-first prefix with the map. Reuse only branches
+// reachable from the new root, without reading untouched subtrees to fill it.
+function indexHead(root, branches) {
+  const head = {}
+  let remaining = HEAD_BYTES - 2
+  const queue = root ? [root] : []
+  for (let i = 0; i < queue.length; i++) {
+    const { key } = queue[i]
+    const children = branches.get(key)
+    if (!children) continue
+    remaining -= Buffer.byteLength(JSON.stringify(children)) + key.length + 4
+    if (remaining < 0) break
+    head[key] = children
+    if (!isLand(children[0])) queue.push(...children)
+  }
+  return head
+}
+
+// Independent batches at the same depth can overlap. A batch of 100 detailed
+// parcels can exceed the SDK response budget even if each one fits inline.
+async function readLevel(repo, refs) {
+  const batches = []
+  let keys = [], bytes = 0
+  for (const ref of refs) {
+    const size = (ref.bytes || 4096) + 128
+    if (keys.length && (keys.length >= READ_BATCH || bytes + size > READ_BYTES)) {
+      batches.push(keys)
+      keys = []
+      bytes = 0
+    }
+    keys.push(ref.key)
+    bytes += size
+  }
+  if (keys.length) batches.push(keys)
+  const nodes = new Map()
+  await forEachBatch(batches, async ids => {
+    const docs = await repo.getDocuments(ids)
+    for (const key of ids) {
+      if (!docs.has(key)) throw storageError()
+      nodes.set(key, docs.get(key))
+    }
+  })
+  return nodes
+}
+
+async function queryLandRefs(repo, root, boxes, onSkipped, loadedBranches = new Map()) {
   function matches(ref) {
     const [left, bottom, right, top] = ref.bbox
     if (boxes.some(box => left <= box[2] && right >= box[0] && bottom <= box[3] && top >= box[1])) return true
@@ -280,28 +331,34 @@ async function queryLandIndex(repo, root, boxes, unpack, onSkipped, loadedBranch
     return false
   }
 
-  const lands = []
   let level = root && matches(root) ? [root] : []
-  while (level.length) {
+  // Sibling leaves always have the same depth.
+  while (level.length && !isLand(level[0])) {
     const next = []
-    for (let i = 0; i < level.length; i += READ_BATCH) {
-      const keys = level.slice(i, i + READ_BATCH).map(ref => ref.key)
-      const nodes = await repo.getDocuments(keys)
-      if (nodes.size !== keys.length) {
-        throw storageError()
-      }
-      await forEachBatch(keys, async key => {
-        const data = nodes.get(key)
-        if (key.startsWith(LAND_PREFIX)) lands.push(await unpack(repo, data))
-        else {
-          loadedBranches?.set(key, data.children)
-          next.push(...data.children.filter(matches))
-        }
-      })
+    const nodes = await readLevel(repo, level.filter(ref => !loadedBranches.has(ref.key)))
+    for (const { key } of level) {
+      const children = loadedBranches.get(key) || nodes.get(key)?.children
+      if (!children?.length) throw storageError()
+      loadedBranches.set(key, children)
+      next.push(...children.filter(matches))
     }
     level = next
   }
-  return lands
+  return level
 }
 
-module.exports = { buildLandIndex, updateLandIndex, queryLandIndex, compareOrder }
+async function readLands(repo, refs, unpack) {
+  const nodes = await readLevel(repo, refs)
+  const lands = new Map()
+  await forEachBatch(refs, async ({ key }) => {
+    lands.set(key, await unpack(repo, nodes.get(key)))
+  })
+  return refs.map(ref => lands.get(ref.key))
+}
+
+async function queryLandIndex(repo, root, boxes, unpack, onSkipped, loadedBranches) {
+  const refs = await queryLandRefs(repo, root, boxes, onSkipped, loadedBranches)
+  return readLands(repo, refs, unpack)
+}
+
+module.exports = { buildLandIndex, updateLandIndex, queryLandIndex, compareOrder, indexHead, queryLandRefs, readLands }

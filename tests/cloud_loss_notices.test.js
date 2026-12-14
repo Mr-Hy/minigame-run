@@ -4,7 +4,7 @@ const { createLossNotices, queueLossNotice } = require('../cloudfunctions/runnin
 
 const templateId = 'hyieEy8910ml7wX5E1z3a5WOj4WFYZqGv2tpQ3P0wEI'
 const context = { APPID: 'running-app', OPENID: 'private-wechat-recipient' }
-const report = { id: 'report-one', recipient: 'alice', challenger: 'bob', ended_at: 1730000000,
+const report = { id: 'report-one', recipient: 'alice', challenger: 'bob', ended_at: 1729913600, settled_at: 1730000000.123,
   area_m2: 231.6, pace_s_per_km: 339, regions: [{ latitude: 31, longitude: 121, area_m2: 231.6 }] }
 
 function setup(reply = () => ({ errCode: 0 }), config = {}) {
@@ -28,10 +28,11 @@ function setup(reply = () => ({ errCode: 0 }), config = {}) {
       return reply(calls.length)
     } } }
   } }
-  const notices = createLossNotices(repo, cloud, { env: config, now: () => time })
-  return { notices, repo, calls, documents, tick(ms) { time += ms },
+  const now = () => time
+  const notices = createLossNotices(repo, cloud, { env: config, now })
+  return { notices, repo, calls, documents, now, tick(ms) { time += ms },
     accept: (grantId = 'first', version) => notices.subscribe('alice', context, templateId, grantId, version),
-    capture: (event = report) => repo.transaction(tx => queueLossNotice(tx, event)) }
+    capture: (event = report, cutoff) => repo.transaction(tx => queueLossNotice(tx, event, config, cutoff)) }
 }
 
 test('一次接受只推下一次失地，重复登记或同时发送不重发，消息只寄给授权的微信身份', async () => {
@@ -70,6 +71,75 @@ test('授权已撤回或投递结果未知时保留战报，不重复推送', as
     assert.deepEqual(await notices.dispatch(), {})
     assert.equal(calls.length, 1)
   }
+})
+
+test('更换模板后旧授权不入队，队列内的旧提醒停止投递，新授权仍可生效', async () => {
+  const env = {}
+  const { notices, accept, capture, documents, calls } = setup(undefined, env)
+  await accept()
+  await capture()
+  await accept('second')
+  env.LOSS_NOTICE_TEMPLATE_ID = 'new-template'
+  assert.deepEqual(await notices.settings('alice'), { template_id: 'new-template', subscribed: false })
+  await capture({ ...report, id: 'after-change' })
+  assert.equal([...documents.values()].filter(row => row.notice_due_at != null).length, 1)
+  assert.deepEqual(await notices.dispatch(), { skipped: 1 })
+  assert.deepEqual(await notices.dispatch(), {})
+  assert.equal(calls.length, 0)
+  await notices.subscribe('alice', context, 'new-template', 'third')
+  await capture({ ...report, id: 'after-grant' })
+  assert.deepEqual(await notices.dispatch(), { sent: 1 })
+  assert.equal(calls[0].templateId, 'new-template')
+})
+
+test('延迟处理失地战报只消费结算时已有的订阅', async () => {
+  const { notices, now, tick, accept, capture, calls } = setup()
+  const cutoff = now()
+  tick(1)
+  await accept()
+  await capture(report, cutoff)
+  assert.equal((await notices.settings('alice')).subscribed, true)
+  assert.deepEqual(await notices.dispatch(), {})
+  await capture({ ...report, id: 'next-loss' }, now())
+  assert.deepEqual(await notices.dispatch(), { sent: 1 })
+  assert.equal(calls.length, 1)
+})
+
+test('失地已发布但尚未入账时重新订阅，旧提醒只发一次，新授权保留到下场', async t => {
+  t.mock.method(Date, 'now', () => 1730000000123)
+  const { notices, repo, now, tick, accept, capture, calls } = setup()
+  await accept('first', 'trial')
+  tick(1)
+  const at = now()
+  const pending = { ...report, settled_at: at / 1000 }
+  await repo.set('run', { transfers: [{ owner: 'alice', report: pending }] })
+  await repo.set('park-map', { transfer: { key: 'run', offset: 0, at } })
+  assert.equal((await notices.settings('alice')).subscribed, false)
+  assert.equal((await accept('first')).subscribed, false)
+  assert.equal((await accept('second', 'develop')).subscribed, true)
+  assert.equal((await accept('second')).subscribed, true)
+  assert.equal((await notices.settings('alice')).subscribed, true)
+  tick(120000)
+  assert.deepEqual(await notices.dispatch(), { sent: 1 })
+  assert.equal(calls[0].data.time3.value, '2024-10-27 11:33')
+  await capture(pending, at)
+  await repo.set('park-map', {})
+  assert.deepEqual(await notices.dispatch(), {})
+  assert.equal((await notices.settings('alice')).subscribed, true)
+  await capture({ ...report, id: 'next-loss' })
+  assert.deepEqual(await notices.dispatch(), { sent: 1 })
+  assert.deepEqual(calls.map(message => message.miniprogramState), ['trial', 'developer'])
+  assert.equal((await accept('second')).subscribed, false)
+})
+
+test('失地发布后同一毫秒首次订阅也不会收到已发布的战报', async () => {
+  const { notices, repo, now, accept, capture } = setup()
+  await repo.set('run', { transfers: [{ owner: 'alice', report }] })
+  await repo.set('park-map', { transfer: { key: 'run', offset: 0, at: now() } })
+  await accept()
+  await capture(report, now())
+  assert.deepEqual(await notices.dispatch(), {})
+  assert.equal((await notices.settings('alice')).subscribed, true)
 })
 
 test('收到微信明确限流响应后退避重试，成功后停止', async () => {

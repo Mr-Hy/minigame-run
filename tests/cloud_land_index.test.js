@@ -1,6 +1,6 @@
 const test = require('node:test')
 const assert = require('node:assert/strict')
-const { buildLandIndex, updateLandIndex, queryLandIndex, compareOrder } = require('../cloudfunctions/running/land-index')
+const { buildLandIndex, updateLandIndex, queryLandIndex, compareOrder, indexHead } = require('../cloudfunctions/running/land-index')
 
 const pack = (_, value) => ({ value }), unpack = (_, data) => data.value
 const world = [[-1e7, -1e7, 1e7, 1e7]]
@@ -135,6 +135,51 @@ test('空树逐步升层，删除空分支后根能降回单块和空树', async
   await assert.rejects(updateLandIndex(repo, leaf, [deleted[0]], [land(500, 50, 50)], pack),
     { code: 'storage_unavailable' })
   assert.deepEqual(repo.writes, [])
+})
+
+test('索引摘要有大小上限，未包含的分支按视野补读，更新后仍能读到全部地块', async () => {
+  const repo = repository()
+  const lands = Array.from({ length: 1024 }, (_, i) => land(i, i * 25, 0))
+  const branches = new Map()
+  const root = await updateLandIndex(repo, null, [], lands, pack, branches)
+  const head = indexHead(root, branches)
+  assert.ok(Buffer.byteLength(JSON.stringify(head)) <= 64 * 1024)
+  assert.ok(head[root.key] && Object.keys(head).length < branches.size)
+  const loaded = new Map(Object.entries(head))
+  const visible = await queryLandIndex(repo, root, [[25580, 0, 25590, 10]], unpack, undefined, loaded)
+  assert.deepEqual(visible, [lands.at(-1)])
+  assert.ok(repo.reads.length < 10)
+  assert.ok(repo.reads.every(key => !head[key]))
+  const last = { ...visible[0], owner: 'new' }
+  const next = await updateLandIndex(repo, root, visible, [last], pack, loaded)
+  const fresh = new Map(Object.entries(indexHead(next, loaded)))
+  const rows = await queryLandIndex(repo, next, world, unpack, undefined, fresh)
+  assert.deepEqual(byId(rows), [...lands.slice(0, -1), last])
+})
+
+test('密集轮廓按字节拆批，同一批次缺块时不返回残缺地图', async () => {
+  const repo = repository()
+  const lands = Array.from({ length: 80 }, (_, i) => {
+    const item = land(i, i * 25, 0)
+    const ring = Array.from({ length: 520 }, (_, j) => {
+      const angle = j / 520 * Math.PI * 2
+      return [i * 25 + Math.cos(angle), Math.sin(angle)]
+    })
+    return { ...item, shape: [[...ring, ring[0]]] }
+  })
+  const root = await buildLandIndex(repo, [], lands, pack)
+  const read = repo.getDocuments
+  let batches = 0
+  repo.getDocuments = async keys => {
+    const docs = await read(keys)
+    if (keys[0].startsWith('t')) batches++
+    assert.ok(Buffer.byteLength(JSON.stringify([...docs])) < 1024 * 1024)
+    return docs
+  }
+  assert.deepEqual(byId(await queryLandIndex(repo, root, world, unpack)), lands)
+  assert.ok(batches > 1)
+  repo.docs.delete(repo.reads.find(key => key.startsWith('t')))
+  await assert.rejects(queryLandIndex(repo, root, world, unpack), { code: 'storage_unavailable' })
 })
 
 test('重叠地块随机批量增删、投影字段变更与全量结果一致', async () => {

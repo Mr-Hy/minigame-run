@@ -47,23 +47,35 @@ function rounded(value, scale) {
   return Math.round(value * scale) / scale
 }
 
-function runPerformance(result, track, ownedArea) {
-  let claimed = 0, captured = 0
-  for (const part of result.outcomes) {
-    if (part.outcome === 'claimed') claimed += part.area_m2
-    if (part.outcome === 'captured') captured += part.area_m2
-  }
+function runPerformance(result, track) {
   return { longest_distance: rounded(result.distance_m, DISTANCE_UNITS),
-    fastest_1k: track.fastest_1k, fastest_5k: track.fastest_5k,
-    largest_gain: rounded(claimed + captured, AREA_UNITS), largest_capture: rounded(captured, AREA_UNITS),
-    peak_area: rounded(ownedArea, AREA_UNITS) }
+    fastest_1k: track.fastest_1k, fastest_5k: track.fastest_5k }
+}
+
+function updateAchievements(state, { run_id, ended_at }, performance, totals) {
+  const updates = { records: [], milestones: [] }
+  for (const [key, value] of Object.entries(performance)) {
+    if (!(value > 0)) continue
+    const previous = state.records[key]?.value ?? null
+    const timed = key === 'fastest_1k' || key === 'fastest_5k'
+    if (previous !== null && (timed ? value >= previous : value <= previous)) continue
+    state.records[key] = { value, ended_at, run_id }
+    updates.records.push({ key, value, previous })
+  }
+
+  for (const [key, value] of Object.entries(totals)) {
+    for (const threshold of THRESHOLDS[key]) {
+      if (state.totals[key] < threshold && value >= threshold) updates.milestones.push({ key, threshold })
+    }
+    state.totals[key] = value
+  }
+  return updates
 }
 
 async function publishAchievements(tx, result, performance) {
-  const { player_id, run_id, ended_at } = result
-  const updates = { records: [], milestones: [] }
+  const { player_id, ended_at } = result
   const distance = performance.longest_distance
-  if (distance <= 0) return updates
+  if (distance <= 0) return { records: [], milestones: [] }
 
   const { week, day } = scorePeriods(ended_at)
   const stateKey = achievementKey(player_id)
@@ -75,30 +87,38 @@ async function publishAchievements(tx, result, performance) {
   if (newDay) weekly.days.push(day)
   weekly.distance_m = rounded(weekly.distance_m + distance, DISTANCE_UNITS)
 
-  for (const [key, value] of Object.entries({ ...performance, best_week: weekly.distance_m })) {
-    if (!(value > 0)) continue
-    const previous = state.records[key]?.value ?? null
-    const timed = key === 'fastest_1k' || key === 'fastest_5k'
-    if (previous !== null && (timed ? value >= previous : value <= previous)) continue
-    state.records[key] = { value, ended_at, run_id }
-    updates.records.push({ key, value, previous })
-  }
-
-  const totals = {
-    ...state.totals,
+  const updates = updateAchievements(state, result, { ...performance, best_week: weekly.distance_m }, {
     total_distance: rounded(state.totals.total_distance + distance, DISTANCE_UNITS),
-    running_days: state.totals.running_days + Number(newDay),
-    total_gain: rounded(state.totals.total_gain + performance.largest_gain, AREA_UNITS),
-    capture_runs: state.totals.capture_runs + Number(performance.largest_capture > 0)
-  }
-  for (const [key, thresholds] of Object.entries(THRESHOLDS)) {
-    for (const threshold of thresholds) {
-      if (state.totals[key] < threshold && totals[key] >= threshold) updates.milestones.push({ key, threshold })
-    }
-  }
+    running_days: state.totals.running_days + Number(newDay)
+  })
   await tx.set(weekKey, weekly)
-  await tx.set(stateKey, { records: state.records, totals })
+  await tx.set(stateKey, state)
   return updates
 }
 
-module.exports = { achievements, recordShare, runPerformance, publishAchievements }
+async function publishLandAchievements(tx, result, ownedArea) {
+  let claimed = 0, captured = 0
+  for (const part of result.outcomes) {
+    if (part.outcome === 'claimed') claimed += part.area_m2
+    if (part.outcome === 'captured') captured += part.area_m2
+  }
+  const gain = rounded(claimed + captured, AREA_UNITS)
+  const capture = rounded(captured, AREA_UNITS)
+  const capturedThisRun = captured > 0
+  const peak = rounded(ownedArea, AREA_UNITS)
+  if (!gain && !peak && !capturedThisRun) return { records: [], milestones: [] }
+
+  // A delayed claim may finish after other runs have updated this player's records.
+  const stateKey = achievementKey(result.player_id)
+  const state = await tx.get(stateKey) || emptyState()
+  const updates = updateAchievements(state, result, {
+    largest_gain: gain, largest_capture: capture, peak_area: peak
+  }, {
+    total_gain: rounded(state.totals.total_gain + gain, AREA_UNITS),
+    capture_runs: state.totals.capture_runs + Number(capturedThisRun)
+  })
+  if (gain || capturedThisRun || updates.records.length) await tx.set(stateKey, state)
+  return updates
+}
+
+module.exports = { achievements, recordShare, runPerformance, publishAchievements, publishLandAchievements }

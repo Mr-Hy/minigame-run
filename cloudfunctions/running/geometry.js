@@ -1,7 +1,9 @@
 const clip = require('polygon-clipping')
 
 const METERS_PER_DEGREE = Math.PI / 180 * 6371008.8
-const EPSILON_M = 1e-6
+const LATITUDE_BAND_M = METERS_PER_DEGREE / 100
+const MICRONS_PER_METER = 1e6
+const EPSILON_M = 1 / MICRONS_PER_METER
 const PACE_ANOMALY_THRESHOLD_M_PER_S = 5
 const reasonMessages = {
   no_valid_points: '跑步期间没有精度误差在 50 米以内的定位点',
@@ -42,10 +44,127 @@ function area(shape) {
   return shape.reduce((sum, ring, i) => sum + (i === 0 ? 1 : -1) * ringArea(ring), 0)
 }
 
+// Integrate x dy along each edge, splitting the trapezoid at the same
+// latitude bands as localScale. Interior edges then cancel even after a cut.
+function scaledRingArea(grid, ring) {
+  const origin = ring[0][0]
+  let sum = 0
+  for (let i = 1; i < ring.length; i++) {
+    const a = ring[i - 1], b = ring[i]
+    if (a[1] === b[1]) continue
+    const rising = a[1] < b[1]
+    const low = rising ? a : b, high = rising ? b : a
+    let x = low[0] - origin, y = low[1]
+    for (let band = Math.round(y / LATITUDE_BAND_M); y < high[1]; band++) {
+      const end = Math.min(high[1], (band + 0.5) * LATITUDE_BAND_M)
+      if (end <= y) continue
+      const next = end === high[1] ? high[0] - origin
+        : low[0] - origin + (high[0] - low[0]) * ((end - low[1]) / (high[1] - low[1]))
+      sum += (rising ? 1 : -1) * (x + next) * (end - y) * grid.localScale(band * LATITUDE_BAND_M)
+      x = next
+      y = end
+    }
+  }
+  return Math.abs(sum) / 2
+}
+
+function mapCoordinates(points, convert) {
+  return points.map(value => Array.isArray(value) ? mapCoordinates(value, convert) : convert(value))
+}
+
+function microns(meters) {
+  return Math.round(meters * MICRONS_PER_METER)
+}
+
+// A cut can lie a few floating-point steps off the original sloping edge.
+// Bound roundoff in the determinant and reuse the same vertex on both sides.
+function onSharedEdge(a, b, p) {
+  const x = Math.max(Math.abs(a[0]), Math.abs(b[0]))
+  const y = Math.max(Math.abs(a[1]), Math.abs(b[1]))
+  const error = x * Math.abs(b[1] - a[1]) + y * Math.abs(b[0] - a[0])
+  if (Math.abs(orientation(a, b, p)) > 8 * Number.EPSILON * error) return false
+
+  // Original GPS vertices allow an exact test even far from the origin.
+  // Only interpolated cuts need the roundoff allowance above.
+  const coords = [...a, ...b, ...p]
+  const units = coords.map(microns)
+  if (units.some((v, i) => v / MICRONS_PER_METER !== coords[i])) return true
+  const [ax, ay, bx, by, px, py] = units.map(BigInt)
+  return (bx - ax) * (py - ay) === (by - ay) * (px - ax)
+}
+
+function alignSharedEdges(parts) {
+  if (parts.length < 2) return
+  const vertices = []
+  for (const part of parts) {
+    for (const ring of part.shape) {
+      for (let i = 1; i < ring.length; i++) vertices.push({ part, point: ring[i] })
+    }
+  }
+  const sorted = []
+  function cutsAlong(part, a, b) {
+    // Horizontal and vertical edges already share an exact coordinate.
+    if (a[0] === b[0] || a[1] === b[1]) return
+    // Search the shorter span so a long, almost horizontal edge does not
+    // scan the whole route. Build each sorted index only if needed.
+    const k = Math.abs(a[0] - b[0]) < Math.abs(a[1] - b[1]) ? 0 : 1
+    const other = 1 - k
+    if (!sorted[k]) sorted[k] = vertices.slice().sort((u, v) =>
+      u.point[k] - v.point[k] || u.point[other] - v.point[other])
+    const index = sorted[k]
+    const start = Math.min(a[k], b[k]), end = Math.max(a[k], b[k])
+    const low = Math.min(a[other], b[other]), high = Math.max(a[other], b[other])
+    let lo = 0, hi = index.length
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1
+      if (index[mid].point[k] <= start) lo = mid + 1
+      else hi = mid
+    }
+    let cuts
+    for (let i = lo; i < index.length; i++) {
+      const { part: source, point: p } = index[i]
+      if (p[k] >= end) break
+      if (source === part || p[other] <= low || p[other] >= high || !onSharedEdge(a, b, p)) continue
+      if (!cuts) cuts = []
+      const last = cuts[cuts.length - 1]
+      if (!last || last[0] !== p[0] || last[1] !== p[1]) cuts.push(p)
+    }
+    return a[k] < b[k] ? cuts : cuts?.reverse()
+  }
+
+  // Copy only rings that need splits. The map index hashes the original lands.
+  for (const part of parts) {
+    part.shape = part.shape.map(ring => {
+      let result
+      for (let i = 1; i < ring.length; i++) {
+        const cuts = cutsAlong(part, ring[i - 1], ring[i])
+        if (cuts) {
+          if (!result) result = ring.slice(0, i)
+          for (const p of cuts) result.push(p)
+        }
+        if (result) result.push(ring[i])
+      }
+      return result || ring
+    })
+  }
+}
+
+function clipShapes(operation, ...shapes) {
+  try {
+    return operation(...shapes)
+  } catch (error) {
+    // A shared edge split by previous claims can yield two almost identical
+    // intersections. Retry once with integer inputs on the GPS grid.
+    if (!/^Unable to (complete output ring|find segment #)/.test(error.message)) throw error
+    const scaled = mapCoordinates(shapes, microns)
+    return mapCoordinates(operation(...scaled), value => value / MICRONS_PER_METER)
+  }
+}
+
 // Each clipping result already consists of disjoint, normalized polygons.
 function mergeClipResults(groups) {
   if (groups.length < 2) return groups[0] || []
-  return clip.union(groups.flat())
+  return clipShapes(clip.union, groups.flat())
 }
 
 function bounds(shape) {
@@ -61,6 +180,32 @@ function bounds(shape) {
 
 function rectangle(left, bottom, right, top) {
   return [[[left, bottom], [right, bottom], [right, top], [left, top], [left, bottom]]]
+}
+
+// Only for intersection: a chain strictly beyond one side of the other
+// polygon's box can be replaced by its chord. Both lie in the same open
+// half-plane, so neither crossings nor winding inside the box change.
+function forIntersection(shape, [left, bottom, right, top]) {
+  function outside([x, y]) {
+    return (x < left ? 1 : x > right ? 2 : 0) | (y < bottom ? 4 : y > top ? 8 : 0)
+  }
+  return shape.map(ring => {
+    if (ring.length < 32) return ring
+    const kept = [ring[0]]
+    let side = outside(ring[0])
+    let previous = outside(ring[1])
+    for (let i = 2; i < ring.length; i++) {
+      const current = outside(ring[i])
+      side &= previous
+      if (!(side & current)) {
+        kept.push(ring[i - 1])
+        side = previous
+      }
+      previous = current
+    }
+    kept.push(ring[ring.length - 1])
+    return kept.length >= 4 ? kept : ring
+  })
 }
 
 // Collect intersections with a horizontal scanline. Its interior spans are
@@ -107,7 +252,7 @@ function withoutHoles(shape) {
     const [left, bottom, right, top] = bounds(piece)
     const cut = insidePoint([piece[1]])[1]
     for (const slab of [rectangle(left, bottom, right, cut), rectangle(left, cut, right, top)]) {
-      for (const polygon of clip.intersection(piece, slab)) pending.push(polygon)
+      for (const polygon of clipShapes(clip.intersection, piece, slab)) pending.push(polygon)
     }
   }
   return pieces
@@ -138,10 +283,11 @@ function loopProblem(ring) {
   return ringArea(ring) > 0 ? null : 'degenerate_loop'
 }
 
-function intersectsView(shape, box) {
+function intersectsView(shape, box, extent = bounds(shape)) {
   const [left, bottom, right, top] = box
-  const [xmin, ymin, xmax, ymax] = bounds(shape)
+  const [xmin, ymin, xmax, ymax] = extent
   if (xmax < left || xmin > right || ymax < bottom || ymin > top) return false
+  if (xmin >= left && xmax <= right && ymin >= bottom && ymax <= top) return true
   const boundary = rectangle(left, bottom, right, top)[0]
   for (const ring of shape) {
     for (let i = 1; i < ring.length; i++) {
@@ -163,17 +309,56 @@ class Grid {
     }
     this.origin = { latitude, longitude }
     this.lngScale = METERS_PER_DEGREE * Math.cos(latitude * Math.PI / 180)
+    this.xLimit = Math.max(1, microns(this.lngScale * 180)) / MICRONS_PER_METER
   }
 
   toXY(latitude, lng) {
     const x = longitude(lng - this.origin.longitude) * this.lngScale
     const y = (latitude - this.origin.latitude) * METERS_PER_DEGREE
-    return [Math.round(x * 1e6) / 1e6, Math.round(y * 1e6) / 1e6]
+    return [microns(x) / MICRONS_PER_METER, microns(y) / MICRONS_PER_METER]
   }
 
   toGeo(x, y) {
+    const delta = Math.abs(x) === this.xLimit ? Math.sign(x) * 180 : x / this.lngScale
     return { latitude: this.origin.latitude + y / METERS_PER_DEGREE,
-      longitude: longitude(this.origin.longitude + x / this.lngScale) }
+      longitude: longitude(this.origin.longitude + delta) }
+  }
+
+  // Keep each step on the closest copy of the world. Only routes that
+  // cross the projection seam need a new array.
+  unwrapRoute(route) {
+    const width = 2 * this.xLimit
+    let result, offset = 0
+    for (let i = 1; i < route.length; i++) {
+      const [x, y] = route[i]
+      const dx = x - route[i - 1][0]
+      if (Math.abs(dx) > this.xLimit) {
+        if (!result) result = route.slice(0, i)
+        offset -= Math.sign(dx) * width
+      }
+      if (result) result.push(offset ? [microns(x + offset) / MICRONS_PER_METER, y] : route[i])
+    }
+    return result || route
+  }
+
+  // Confirm the continuous outline first. The map index and all other
+  // runs use the original world, so cut and translate only for storage.
+  splitAtWrap(shape) {
+    const [left, bottom, right, top] = bounds(shape)
+    const limit = this.xLimit, width = 2 * limit
+    if (left >= -limit && right <= limit) return [shape]
+    const parts = []
+    const first = Math.floor((left + limit) / width)
+    const last = Math.ceil((right + limit) / width) - 1
+    for (let turn = first; turn <= last; turn++) {
+      const shift = turn * width
+      const strip = rectangle(shift - limit, bottom, shift + limit, top)
+      const pieces = first === last ? [shape] : clipShapes(clip.intersection, shape, strip)
+      for (const piece of pieces) {
+        parts.push(turn ? piece.map(ring => ring.map(([x, y]) => [x - shift, y])) : piece)
+      }
+    }
+    return parts
   }
 
   defaultBounds() {
@@ -184,7 +369,7 @@ class Grid {
   viewportBoxes({ west, south, east, north }) {
     const [left, bottom] = this.toXY(south, west)
     const [right, top] = this.toXY(north, east)
-    const limit = this.lngScale * 180
+    const limit = this.xLimit
     if (east - west === 360) return [[-limit, bottom, limit, top]]
     if (left > right) {
       return [[left, bottom, limit, top], [-limit, bottom, right, top]]
@@ -199,12 +384,14 @@ class Grid {
   // XY is the common frame for intersecting shapes. Convert its east-west axis
   // to local metres on a nearby standard parallel (within 0.005 degrees).
   localScale(y) {
-    const latitude = Math.min(90, Math.max(-90, this.origin.latitude + Math.round(y / METERS_PER_DEGREE * 100) / 100))
+    const latitude = Math.min(90, Math.max(-90, this.origin.latitude + Math.round(y / LATITUDE_BAND_M) / 100))
     return METERS_PER_DEGREE * Math.cos(latitude * Math.PI / 180) / this.lngScale
   }
 
   measureDistance(a, b) {
-    return Math.hypot((b[0] - a[0]) * this.localScale((a[1] + b[1]) / 2), b[1] - a[1])
+    let dx = b[0] - a[0]
+    if (Math.abs(dx) > this.xLimit) dx -= Math.round(dx / (2 * this.xLimit)) * 2 * this.xLimit
+    return Math.hypot(dx * this.localScale((a[1] + b[1]) / 2), b[1] - a[1])
   }
 
   planarArea(shape) {
@@ -213,7 +400,10 @@ class Grid {
 
   measureArea(shape) {
     const [, bottom, , top] = bounds(shape)
-    return area(shape) * this.localScale((bottom + top) / 2)
+    if (Math.round(bottom / LATITUDE_BAND_M) === Math.round(top / LATITUDE_BAND_M)) {
+      return area(shape) * this.localScale((bottom + top) / 2)
+    }
+    return shape.reduce((sum, ring, i) => sum + (i ? -1 : 1) * scaledRingArea(this, ring), 0)
   }
 
   validFixes(start, end, points) {
@@ -233,7 +423,7 @@ class Grid {
     return this.analyzeFixes(start, end, this.validFixes(start, end, points))
   }
 
-  analyzeFixes(start, end, samples) {
+  analyzeFixes(start, end, samples, checkLoop = true) {
     const ring = []
     let previousTime = start, maxGap = 0, meters = 0
     for (const sample of samples) {
@@ -252,16 +442,17 @@ class Grid {
     if (closure !== null && closure > 30 + EPSILON_M) reasons.push('finish_too_far')
     if (meters < 300 - EPSILON_M) reasons.push('distance_too_short')
     let polygon = null
-    if (!reasons.length) {
+    if (checkLoop && !reasons.length) {
       if (closure > 0 || ring.length === 1) ring.push(ring[0])
-      const issue = loopProblem(ring)
+      const continuous = this.unwrapRoute(ring)
+      const issue = loopProblem(continuous)
       if (issue) reasons.push(issue)
-      else polygon = [ring]
+      else polygon = [continuous]
     }
     return { distance_m: meters, duration_s: duration, pace_s_per_km: meters ? Math.round(duration * 1000 / meters) : null,
       pace_anomaly: meters > PACE_ANOMALY_THRESHOLD_M_PER_S * duration + EPSILON_M,
       valid_point_count: samples.length, max_gap_s: maxGap, closure_distance_m: closure,
-      valid_loop: !reasons.length, reasons, reason_messages: reasons.map(r => reasonMessages[r]),
+      valid_loop: !!polygon, reasons, reason_messages: reasons.map(r => reasonMessages[r]),
       area_m2: polygon ? this.measureArea(polygon) : 0, polygon }
   }
 
@@ -277,9 +468,10 @@ class Grid {
   }
 
   settle(lands, player, pace, loop, placements) {
-    const remaining = [], acquisitions = [], occupied = [], sameScore = []
+    const remaining = [], occupied = [], defended = [], sameScore = []
     const events = new Map()
-    const [left, bottom, right, top] = bounds(loop)
+    const loopBox = bounds(loop)
+    const [left, bottom, right, top] = loopBox
     const record = (outcome, previousOwner, oldPace, owner, score, parts) => {
       const key = JSON.stringify([outcome, previousOwner, oldPace, owner, score])
       if (!events.has(key)) events.set(key, { info: {outcome, previous_owner: previousOwner,
@@ -291,37 +483,52 @@ class Grid {
       remaining.push(land)
       if (placements) placements.set(land, source)
     }
-    for (const land of lands) {
-      const { owner, pace_s_per_km: score, shape } = land
-      const [xmin, ymin, xmax, ymax] = bounds(shape)
-      if (xmin > right || ymin > top || xmax < left || ymax < bottom) {
+    const subject = { shape: loop }
+    const shared = [subject]
+    const candidates = lands.map(land => {
+      const box = bounds(land.shape)
+      const [xmin, ymin, xmax, ymax] = box
+      if (xmin > right || ymin > top || xmax < left || ymax < bottom) return { land }
+      const touches = xmin === right || ymin === top || xmax === left || ymax === bottom
+      const part = { land, shape: land.shape, box, touches }
+      if (!touches) shared.push(part)
+      return part
+    })
+    alignSharedEdges(shared)
+    const aligned = subject.shape
+    for (const candidate of candidates) {
+      const { land, shape, box, touches } = candidate
+      if (!shape) {
         remaining.push(land)
         continue
       }
-      const overlap = clip.intersection(loop, shape)
+      const { owner, pace_s_per_km: score } = land
+      // A shared side may merge same-pace lands, but has no area to contest.
+      const overlap = touches ? [] : clipShapes(clip.intersection, forIntersection(aligned, box), forIntersection(shape, loopBox))
       const own = owner === player, wins = pace < score
       if (overlap.length) {
         occupied.push(shape)
         record(own ? 'defended' : wins ? 'captured' : 'failed', owner, score,
           wins ? player : owner, Math.min(score, pace), overlap)
         if (wins) {
-          for (const part of clip.difference(shape, loop)) addLand(owner, score, part, land)
-          acquisitions.push(overlap)
+          for (const part of clipShapes(clip.difference, shape, aligned)) addLand(owner, score, part, land)
           continue
         }
+        defended.push(shape)
       }
-      if (own && pace === score) sameScore.push(land)
+      if (own && pace === score) sameScore.push(candidate)
       else remaining.push(land)
     }
-    const empty = clip.difference(loop, ...occupied)
-    if (empty.length) {
-      record('claimed', null, null, player, pace, empty)
-      acquisitions.push(empty)
-    }
-    let acquired = mergeClipResults(acquisitions)
-    for (const land of sameScore) {
+    // A whole run region already has its final contour. Keep temporary
+    // vertices only when another overlay (subtraction or merge) needs them.
+    const subtract = shapes => shapes.length ? clipShapes(clip.difference, aligned, ...shapes)
+      : [sameScore.length ? aligned : loop]
+    const empty = subtract(occupied)
+    if (empty.length) record('claimed', null, null, player, pace, empty)
+    let acquired = defended.length === occupied.length ? empty : subtract(defended)
+    for (const { land, shape } of sameScore) {
       if (acquired.length) {
-        const merged = clip.union(acquired, land.shape)
+        const merged = clipShapes(clip.union, acquired, shape)
         // Sharing a boundary segment merges components; touching at one vertex does not.
         if (merged.length < acquired.length + 1) {
           acquired = merged
@@ -342,4 +549,4 @@ class Grid {
   }
 }
 
-module.exports = { Grid, insidePoint, bounds }
+module.exports = { Grid, insidePoint, bounds, withoutHoles, intersectsView }
